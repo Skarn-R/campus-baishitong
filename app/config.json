@@ -1,0 +1,12 @@
+{
+  "port": 8000,
+  "host": "127.0.0.1",
+  "model": "deepseek-chat",
+  "base_url": "https://api.deepseek.com",
+  "temperature": 0.2,
+  "top_k": 5,
+  "recall_n": 20,
+  "chunk_size": 350,
+  "chunk_overlap": 60,
+  "max_answer_chars": 600
+}

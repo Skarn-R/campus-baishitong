@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>校园百事通</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">校园百事通<span>桂电南宁研究院 · 智能向导</span></div>
+    <button class="newchat" id="newchat">＋ 新对话</button>
+    <nav class="nav">
+      <a data-v="chat" class="on"><i class="dot"></i>对话</a>
+      <a data-v="matters"><i class="dot"></i>办事大厅</a>
+      <a data-v="kb"><i class="dot"></i>知识库</a>
+      <a data-v="stats"><i class="dot"></i>运行状态</a>
+    </nav>
+    <div class="spacer"></div>
+    <div class="who">
+      <div class="ava u" style="width:26px;height:26px;font-size:11px">周</div>
+      <div><b>周同学 · 研一</b><span id="llm-state">正在检测…</span></div>
+    </div>
+  </aside>
+
+  <main>
+    <div class="topbar">
+      <div class="crumb">校园百事通 / <b id="crumb">对话</b></div>
+      <div class="right">
+        <span class="tag" id="tag-chunks">知识库 —</span>
+        <span class="tag gray" id="tag-mode">—</span>
+      </div>
+    </div>
+
+    <!-- 对话 -->
+    <section class="view on" id="v-chat">
+      <div class="wrap">
+        <div id="thread"></div>
+        <div id="sugg" class="sugg">
+          <div class="h">试试这样问</div>
+          <div class="row" id="sugg-row"></div>
+        </div>
+        <div class="composer">
+          <div class="ico" title="拍照提问（待接入）">◉</div>
+          <textarea id="input" rows="1" placeholder="问点什么…… 例如：校园卡丢了去哪补？"></textarea>
+          <button class="send" id="send">发送</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 办事大厅 -->
+    <section class="view" id="v-matters">
+      <div class="wrap"><div id="matters"></div></div>
+    </section>
+
+    <!-- 知识库 -->
+    <section class="view" id="v-kb">
+      <div class="wrap">
+        <div class="card">
+          <h3>上传资料</h3>
+          <div class="sub">支持 .txt / .md / .docx；PDF 需先安装 pymupdf（见 README）。上传后自动切块入库。</div>
+          <div class="up">
+            <input type="file" id="file" accept=".txt,.md,.docx,.pdf">
+            <button id="upload">上传并入库</button>
+            <span class="muted" id="up-state"></span>
+          </div>
+        </div>
+        <div class="card">
+          <h3>知识库 · 文档</h3>
+          <div class="sub" id="kb-sub">加载中…</div>
+          <table id="kb-table"><thead>
+            <tr><th>文档</th><th>来源文件</th><th>字数</th><th>块数</th></tr>
+          </thead><tbody></tbody></table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 状态 -->
+    <section class="view" id="v-stats">
+      <div class="wrap">
+        <div class="kpis" id="kpis"></div>
+        <div class="card"><h3>最近提问</h3><div class="sub">用于检查响应速度与拒答情况</div>
+          <table id="recent"><thead><tr><th>问题</th><th>耗时</th><th>置信度</th></tr></thead><tbody></tbody></table>
+        </div>
+        <div class="card"><h3>说明</h3>
+          <div class="sub">这一版是可运行的最小闭环：解析 → 切块 → 混合检索 → 生成 → 引用校验。评测看板等跑完 150 题再补。</div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<aside class="drawer" id="drawer">
+  <header>
+    <span class="close" id="d-close">✕</span>
+    <h4 id="d-title">出处</h4>
+    <div class="m" id="d-meta"></div>
+  </header>
+  <div class="body"><div class="quote" id="d-quote"></div></div>
+</aside>
+
+<script src="app.js"></script>
+</body>
+</html>

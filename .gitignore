@@ -1,0 +1,23 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets / local config
+.env
+.env.local
+
+# Generated index & local screenshots
+app/data/chunks.jsonl
+app/data/docs.json
+app/shots/
+
+# Official contest materials (kept local)
+附件/
+大赛报名通知*.docx
