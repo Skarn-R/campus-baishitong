@@ -1,0 +1,6 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}/campus-guide/.venv/Scripts/python.exe",
+  "python.analysis.extraPaths": ["${workspaceFolder}/campus-guide"],
+  "python.testing.pytestEnabled": true,
+  "python.testing.pytestArgs": ["campus-guide/tests"]
+}

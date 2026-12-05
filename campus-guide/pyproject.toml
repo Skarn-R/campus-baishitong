@@ -1,0 +1,10 @@
+[project]
+name = "campus-guide"
+version = "0.1.0"
+description = "校园百事通 · 基于 RAG 的校园智能向导 Agent（骨架）"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = ["."]
