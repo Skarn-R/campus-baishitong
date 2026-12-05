@@ -2,15 +2,15 @@
 
 ## 已确认决策
 
-- [x] 新建 `campus-guide/`，不改动现有 `app/`
-- [x] 后端 FastAPI + uvicorn
-- [x] 前端 Streamlit
-- [x] 嵌入/重排先接云 API，保留本地适配器接口
-- [x] 向量库 Chroma + BM25
-- [x] 办事事项配置用 YAML
-- [x] 骨架暴露 10 个接口
-- [x] 目录按技术层划分
-- [x] Docker Compose 只起后端
+- [X] 新建 `campus-guide/`，不改动现有 `app/`
+- [X] 后端 FastAPI + uvicorn
+- [X] 前端 Streamlit
+- [X] 嵌入/重排先接云 API，保留本地适配器接口
+- [X] 向量库 Chroma + BM25
+- [X] 办事事项配置用 YAML
+- [X] 骨架暴露 10 个接口
+- [X] 目录按技术层划分
+- [X] Docker Compose 只起后端
 
 ## 待确认（不阻塞骨架）
 
@@ -43,8 +43,8 @@
 
 ### 检索层
 
-- [x] Chroma 安装与持久化读写验证（`chromadb 1.5.9`，`data/chroma`）
-- [x] `retrieval/store.py`：Chroma 客户端工厂（关闭匿名遥测）
+- [X] Chroma 安装与持久化读写验证（`chromadb 1.5.9`，`data/chroma`）
+- [X] `retrieval/store.py`：Chroma 客户端工厂（关闭匿名遥测）
 - [ ] `retrieval/embed.py`：云 API 与本地 bge-m3
 - [ ] `retrieval/hybrid.py`：双路召回、RRF 融合
 - [ ] `retrieval/rerank.py`：云 API 与本地 bge-reranker
@@ -64,13 +64,18 @@
 
 ### 入口层
 
-- [x] Streamlit 安装与主题配置（`.streamlit/config.toml`）
-- [x] `web/app.py` 四页占位可启动
-- [ ] `web/app.py`：对话页、出处抽屉、材料勾选
-- [ ] `web/app.py`：办事向导四步进度与导出
-- [ ] `web/app.py`：评测看板与三组对照
-- [ ] `web/app.py`：管理后台上传与入库状态
-- [ ] 手机端自适应
+- [X] Streamlit 安装与主题配置（`.streamlit/config.toml`）
+- [X] 主界面：对话 / 办事向导 / 管理后台（3 项导航）
+- [X] 对话页（气泡、回答卡片、材料勾选、出处弹层、追问）
+- [X] 办事向导（四步进度、材料清单、时间线、导出）
+- [X] 管理后台独立侧栏：概览 / 知识库管理 / 入库任务 / 评测看板
+- [X] 管理后台登录门禁（空态）；演示模式跳过
+- [X] 管理后台“返回主界面”
+- [X] 评测看板并入管理后台
+- [X] 左侧导航下方「最近通知」
+- [X] 演示模式开关与 `web/demo_data.py`
+- [ ] 接真实 `/api/ask`、`/api/docs`、`/api/stats`、`/api/upload`
+- [ ] 手机端自适应实测
 
 ### 评测
 

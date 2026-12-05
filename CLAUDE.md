@@ -1,0 +1,149 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project context
+
+“校园百事通”是一个面向桂电南宁研究院师生的 RAG 校园事务智能体，参加“弘毅杯”AI 创新实践大赛。仓库里有两套实现，先分清再动手：
+
+- `campus-guide/` — **当前开发目标**：FastAPI + Streamlit + Chroma 的分层骨架。业务逻辑尚未实现，10 个接口中只有健康检查返回 200，其余 9 个返回 501。
+- `app/` — **可运行的旧版 MVP**：零第三方依赖的 Python 标准库 HTTP 服务，BM25 + 字面 TF-IDF 双路召回、DeepSeek 可选、原生 HTML 界面。用它作为行为参考和演示兜底，不要把它当作新架构继续扩展。
+- `prototype/index.html` — 静态设计稿，只能点击切页，没有后端。
+- `_work/` — 生成需求文档与示意图的脚本，不属于运行时。
+
+赛程参考：报名截止 2026-12-08，作品提交 2026-12-09 至 12-15，线下答辩在 12 月下旬（以赛事通知为准）。
+
+## Commands
+
+### 环境（campus-guide）
+
+系统默认 `python` 是 3.14，部分依赖没有轮子。统一使用 Python 3.11 的项目虚拟环境：
+
+```bat
+cd campus-guide
+py -3.11 -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+copy .env.example .env
+```
+
+只验证骨架时可只装轻量依赖：
+
+```bat
+pip install fastapi uvicorn pydantic python-multipart pyyaml httpx pytest
+```
+
+macOS / Linux 把 `.venv\Scripts\` 换成 `.venv/bin/` 即可。
+
+### 后端
+
+```bat
+cd campus-guide
+.venv\Scripts\python.exe -m uvicorn agent.api:app --reload --port 8000
+```
+
+- Swagger：<http://127.0.0.1:8000/docs>
+- 健康检查：<http://127.0.0.1:8000/api/health>
+
+### 前端
+
+```bat
+cd campus-guide
+.venv\Scripts\python.exe -m streamlit run web/app.py
+```
+
+默认 <http://127.0.0.1:8501>，主题在 `.streamlit/config.toml`，通过 `API_BASE_URL` 连接后端。
+
+### 测试
+
+```bat
+cd campus-guide
+.venv\Scripts\python.exe -m pytest -q
+.venv\Scripts\python.exe -m pytest tests/test_smoke.py -q
+.venv\Scripts\python.exe -m pytest tests/test_smoke.py::test_health_returns_200 -q
+.venv\Scripts\python.exe -m compileall -q .
+```
+
+`pyproject.toml` 已设置 `testpaths = ["tests"]` 与 `pythonpath = ["."]`，测试需从 `campus-guide/` 运行。
+
+### 命令行
+
+```bat
+cd campus-guide
+.venv\Scripts\python.exe -m kb.build_all --help
+.venv\Scripts\python.exe -m eval.run_eval --help
+```
+
+两个命令都只显示帮助；实际执行会输出 `TODO: ... 尚未实现` 并返回退出码 2。
+
+### Docker（仅后端）
+
+```bat
+cd campus-guide
+docker compose up --build
+```
+
+### 旧版 MVP
+
+```bat
+cd app
+python server.py
+```
+
+或双击 `app\run.bat`。可选：`pip install pymupdf` 以解析 PDF；在 `app/.env` 写 `DEEPSEEK_API_KEY` 接入模型，不配也能以抽取式回答运行。
+
+## Architecture
+
+### campus-guide（当前目标）
+
+分层与依赖方向（禁止反向依赖）：
+
+```text
+web/app.py
+    │ HTTP
+    ▼
+agent/api.py
+    │
+    ▼
+agent/router.py · agent/generate.py · agent/sop/engine.py · agent/tools/
+    │
+    ▼
+retrieval/service.py
+    │
+    ▼
+retrieval/hybrid.py · retrieval/rerank.py · retrieval/cite.py · retrieval/store.py
+    │
+    ▼
+kb/parse.py · kb/clean.py · kb/chunk.py
+```
+
+- `eval/run_eval.py` 只允许通过 HTTP 调 `/api/ask`，不得 import 业务模块。
+- `web/` 只通过 HTTP 访问后端。
+
+关键约定：
+
+- `agent/api.py` 是接口契约的唯一来源，Pydantic 请求/响应模型与路由都在这里；改动字段必须同步 `docs/api.md`。
+- 10 个接口：`/api/health`、`/api/search`、`/api/ask`、`/api/tools/{name}`、`/api/feedback`、`/api/stats`、`/api/upload`、`/api/ingest`、`/api/docs`、`/api/admin/login`。除健康检查外，骨架阶段统一 501。
+- `kb/chunk.py` 定义 13 字段 `ChunkMetadata`，是知识库、检索、引用、评测共用的数据结构。
+- `retrieval/store.py` 是 Chroma 的唯一入口：加载 `campus-guide/.env`、创建 `PersistentClient`、关闭匿名遥测，默认目录 `data/chroma`。Chroma 为嵌入式使用，不需要单独启动服务。
+- `web/app.py` 主界面三页：对话、办事向导、管理后台；进入管理后台后左侧栏切换为后台导航（概览 / 知识库管理 / 入库任务 / 评测看板），并提供“返回主界面”。主界面导航下方显示「最近通知」；默认空态调用真实 HTTP，左侧「演示模式」使用 `web/demo_data.py` 的本地示例数据。
+- 一次 `/api/ask` 的目标链路：意图路由（qa/procedure/chitchat/invalid）→ 检索 → 生成 → 逐句引用校验 → 三档置信度/拒答 → 结构化回答卡片。
+- 数据流：`data/raw` → 解析（保留页码）→ 清洗 → 切块（400—600 字、重叠 80 字）→ Chroma + BM25 → 检索 → 编排。
+
+### app/（旧版 MVP）
+
+- `server.py`：标准库 `ThreadingHTTPServer`，提供 `/api/ask`、`/api/ingest`、`/api/upload`、`/api/docs`、`/api/stats`、`/api/matters` 与静态页面。
+- `core/ingest.py` 解析 txt/md/docx/pdf 并切块；`core/index.py` 实现 BM25 + TF-IDF + RRF；`core/answer.py` 做拒答阈值、材料组装与引用校验；`core/llm.py` 调用 DeepSeek。
+- `data/matters.json` 是办事事项配置；`prompts/system.txt` 是回答铁律；`web/` 是原生 HTML/JS 界面。
+- 没有第三方依赖，适合答辩现场兜底；但它不是 `campus-guide/` 的实现基础。
+
+## Repository conventions
+
+- 用户可见文案、文档、注释统一使用中文。
+- 骨架阶段禁止写业务实现、示例数据、种子数据或假指标；未实现的函数统一 `TODO: 待实现` + `raise NotImplementedError`，业务接口返回 501。
+- 需求文档中未确定的事项标为 `TODO(待确认)`，先看 `campus-guide/TODO.md`，不要自行臆测。当前待确认包括：会话存储、管理认证、评测集列名、看板数据源、大文件入库、第二模型供应商、OCR、Docker 前端服务。
+- `campus-guide/.env`、`.venv`、`data/chroma`、`data/raw` 内容、`data/chunks.jsonl`、`data/docs.json` 均被忽略，不要提交。仓库中只保留 `.env.example`。
+- 演示数据只放在 `web/demo_data.py`，通过「演示模式」启用；默认空态和提交代码里不要混入业务假数据。
+- 旧版 `app/data/raw/` 有示例文档；不要把示例数据复制到 `campus-guide/data/raw`。
+- Chroma 客户端版本以 `chromadb.__version__` 为准（当前 1.5.9）；`chroma --version` 显示的 1.4.4 是自带服务端组件版本。
+- `PyMuPDF`、`rank-bm25`、`jieba`、`python-docx` 尚未安装到当前 `.venv`；实现知识层/检索层前先执行 `pip install -r requirements.txt`。

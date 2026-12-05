@@ -7,7 +7,11 @@
 
 - `GET /api/health` 返回 `200`。
 - 其余 9 个业务接口返回 `501 Not Implemented`。
-- Streamlit 1.68.0 已安装，四个占位页面可启动（健康检查 `/_stcore/health` 返回 `ok`）。
+- Streamlit 1.68.0 已安装。主界面三页：对话 / 办事向导 / 管理后台。
+- 管理后台为独立侧栏界面，含四个模块：概览 / 知识库管理 / 入库任务 / 评测看板；可“返回主界面”。
+- 空态进入管理后台先显示管理员登录；演示模式直接进入后台。
+- 左侧导航下方新增“最近通知”；演示模式显示示例通知，空态显示通知接口未接入。
+- 左侧提供“演示模式”开关：默认空态调用真实接口；开启后使用本地示例数据。
 - 建库与评测命令行可以显示帮助，执行时提示尚未实现。
 
 ## 环境要求
@@ -48,6 +52,10 @@ pip install fastapi uvicorn pydantic python-multipart pyyaml httpx pytest
 
 ## 启动后端
 
+一键启动（Windows）：双击 `start_all.bat`，会分别打开后端与前端窗口，并自动打开前端页面。
+
+也可以手动启动：
+
 ```bash
 uvicorn agent.api:app --reload --port 8000
 ```
@@ -66,6 +74,13 @@ streamlit run web/app.py
 - 已关闭 Streamlit 匿名使用统计：`browser.gatherUsageStats = false`。
 - 前端通过 `API_BASE_URL` 环境变量连接后端，默认 `http://127.0.0.1:8000`。
 
+### 演示模式
+
+- 默认关闭：页面显示空态，并调用真实 `/api/*`；后端未实现时展示 501 提示。
+- 打开左侧「演示模式」后：使用 `web/demo_data.py` 中的示例回答、事项、通知、文档与指标。
+- 演示模式会跳过管理员登录门禁，直接查看管理后台四个模块。
+- 演示数据只用于界面验收和答辩演示，不代表真实后端数据。
+
 ## 验证骨架
 
 ```bash
@@ -80,7 +95,7 @@ python -m eval.run_eval --help
 - 两个命令行都能显示帮助；
 - 直接执行建库或评测命令时输出 `TODO: ... 尚未实现` 并返回退出码 2。
 
-已验证（2026-12-05）：`compileall` 通过；13 个测试通过；`uvicorn` 启动后 `/api/health` 返回 200，`/api/search`、`/api/stats` 返回 501；Chroma 持久化读写查询通过；Streamlit `/_stcore/health` 返回 `ok`。
+已验证（2026-12-05）：`compileall` 通过；13 个测试通过；`uvicorn` 启动后 `/api/health` 返回 200，`/api/search`、`/api/stats` 返回 501；Chroma 持久化读写查询通过；Streamlit `/_stcore/health` 返回 `ok`；主界面 3 页 + 管理后台 4 模块共 13 组 AppTest 无运行时异常。
 
 ## Docker
 
@@ -118,7 +133,7 @@ campus-guide/
 ├── kb/           # 知识层：解析、清洗、切块、建库
 ├── retrieval/    # 检索层：Chroma 客户端、嵌入、双路召回、重排、引用校验
 ├── agent/        # 编排层：路由、生成、会话、办事状态机、工具、API
-├── web/          # 入口层：Streamlit 四页界面
+├── web/          # 入口层：Streamlit 四页界面与演示数据
 ├── eval/         # 评测脚本与报告
 ├── data/         # 原始文件、解析文本、评测集
 ├── docs/         # 接口契约与架构说明
