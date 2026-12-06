@@ -1,28 +1,30 @@
 @echo off
-chcp 65001 >nul
+chcp 936 >nul
 cd /d "%~dp0"
 
 if not exist ".venv\Scripts\python.exe" (
-  echo æœªæ‰¾åˆ° .venvï¼Œè¯·å…ˆæ‰§è¡Œï¼špy -3.11 -m venv .venv
+  echo Î´ÕÒµ½ .venv£¬ÇëÏÈÖ´ÐÐ£ºpy -3.11 -m venv .venv
   pause
   exit /b 1
 )
 
-netstat -ano | findstr ":8000" >nul
+netstat -ano | findstr ":8000" | findstr "LISTENING" >nul
 if errorlevel 1 (
-  start "æ ¡å›­ç™¾äº‹é€šåŽç«¯" cmd /k ".venv\Scripts\python.exe -m uvicorn agent.api:app --host 127.0.0.1 --port 8000"
+  start "CampusGuide Backend" /D "%~dp0" cmd /k ""%~dp0.venv\Scripts\python.exe" -m uvicorn agent.api:app --host 127.0.0.1 --port 8000"
 ) else (
-  echo åŽç«¯å·²åœ¨ 8000 ç«¯å£è¿è¡Œ
+  echo ºó¶ËÒÑÔÚ 8000 ¶Ë¿ÚÔËÐÐ
 )
 
-netstat -ano | findstr ":8501" >nul
+netstat -ano | findstr ":8501" | findstr "LISTENING" >nul
 if errorlevel 1 (
-  start "æ ¡å›­ç™¾äº‹é€šå‰ç«¯" cmd /k ".venv\Scripts\python.exe -m streamlit run web/app.py --server.port 8501 --browser.gatherUsageStats false"
+  start "CampusGuide Frontend" /D "%~dp0" cmd /k ""%~dp0.venv\Scripts\python.exe" -m streamlit run web/app.py --server.headless true --server.port 8501 --browser.gatherUsageStats false"
 ) else (
-  echo å‰ç«¯å·²åœ¨ 8501 ç«¯å£è¿è¡Œ
+  echo Ç°¶ËÒÑÔÚ 8501 ¶Ë¿ÚÔËÐÐ
 )
 
-echo åŽç«¯æŽ¥å£ï¼šhttp://127.0.0.1:8000/docs
-echo å‰ç«¯é¡µé¢ï¼šhttp://127.0.0.1:8501
-timeout /t 5 >nul
+echo ºó¶Ë½Ó¿Ú£ºhttp://127.0.0.1:8000/docs
+echo Ç°¶ËÒ³Ãæ£ºhttp://127.0.0.1:8501
+ping -n 9 127.0.0.1 >nul
+call "%~dp0check_ports.bat"
 start "" "http://127.0.0.1:8501"
+pause

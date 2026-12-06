@@ -1,18 +1,20 @@
-# 校园百事通 · 骨架
+# 校园百事通 · 最小闭环
 
 基于 RAG 的校园智能向导 Agent，面向桂电南宁研究院师生。
-本仓库当前是**可启动的代码骨架**，不包含业务实现。
+当前已实现**最小 RAG 闭环**：示例文档建库 → 本地哈希向量 + BM25 双路召回 → RRF → 词面重排 → 抽取式/DeepSeek 生成 → 引用校验 → 前端真实问答。
+办事向导、工具调用、上传/入库/管理认证与评测脚本仍属于后续范围。
 
 ## 当前状态
 
 - `GET /api/health` 返回 `200`。
-- 其余 9 个业务接口返回 `501 Not Implemented`。
+- 已实现：`/api/search`、`/api/ask`、`/api/docs`、`/api/stats`。
+- 仍返回 `501`：`/api/tools/{name}`、`/api/feedback`、`/api/upload`、`/api/ingest`、`/api/admin/login`。
 - Streamlit 1.68.0 已安装。主界面三页：对话 / 办事向导 / 管理后台。
 - 管理后台为独立侧栏界面，含四个模块：概览 / 知识库管理 / 入库任务 / 评测看板；可“返回主界面”。
 - 空态进入管理后台先显示管理员登录；演示模式直接进入后台。
 - 左侧导航下方新增“最近通知”；演示模式显示示例通知，空态显示通知接口未接入。
 - 左侧提供“演示模式”开关：默认空态调用真实接口；开启后使用本地示例数据。
-- 建库与评测命令行可以显示帮助，执行时提示尚未实现。
+- 建库命令行已实现；评测命令行仍为 TODO。
 
 ## 环境要求
 
@@ -50,9 +52,20 @@ cp .env.example .env
 pip install fastapi uvicorn pydantic python-multipart pyyaml httpx pytest
 ```
 
+## 构建知识库
+
+先用示例文档跑通（`data/raw/` 已被 `.gitignore` 忽略，不会提交）：
+
+```bat
+copy ..\app\data\raw\*.txt data\raw\
+.venv\Scripts\python.exe -m kb.build_all --raw-dir data/raw --mode full
+```
+
+建库会完成解析 → 清洗 → 切块 → 写 `data/chunks.jsonl` 与 `data/docs.json` → 建 Chroma 集合。
+
 ## 启动后端
 
-一键启动（Windows）：双击 `start_all.bat`，会分别打开后端与前端窗口，并自动打开前端页面。
+服务管理（Windows）：双击 `manage.bat`，可按键选择启动 / 停止 / 检查服务状态；也可以直接双击 `start_all.bat`、`stop_all.bat`、`check_ports.bat`。启动时会打开后端与前端窗口并自动打开前端页面；停止时结束 8000/8501 上的监听进程；检查脚本会同时检查端口监听与 `/api/health`、`/_stcore/health`。批处理文件使用 GBK/ANSI 编码以适配中文 Windows，编辑时请保持该编码。
 
 也可以手动启动：
 
@@ -76,12 +89,12 @@ streamlit run web/app.py
 
 ### 演示模式
 
-- 默认关闭：页面显示空态，并调用真实 `/api/*`；后端未实现时展示 501 提示。
+- 默认关闭：页面显示空态，并调用真实 `/api/*`；知识库为空时返回拒答或空列表。
 - 打开左侧「演示模式」后：使用 `web/demo_data.py` 中的示例回答、事项、通知、文档与指标。
 - 演示模式会跳过管理员登录门禁，直接查看管理后台四个模块。
 - 演示数据只用于界面验收和答辩演示，不代表真实后端数据。
 
-## 验证骨架
+## 验证
 
 ```bash
 pytest
@@ -92,8 +105,8 @@ python -m eval.run_eval --help
 预期：
 
 - 测试全部通过；
-- 两个命令行都能显示帮助；
-- 直接执行建库或评测命令时输出 `TODO: ... 尚未实现` 并返回退出码 2。
+- 建库命令可直接执行（先放入 `data/raw/` 文件）；
+- 评测命令仍只显示帮助，执行时提示尚未实现。
 
 已验证（2026-12-05）：`compileall` 通过；13 个测试通过；`uvicorn` 启动后 `/api/health` 返回 200，`/api/search`、`/api/stats` 返回 501；Chroma 持久化读写查询通过；Streamlit `/_stcore/health` 返回 `ok`；主界面 3 页 + 管理后台 4 模块共 13 组 AppTest 无运行时异常。
 
@@ -126,6 +139,8 @@ settings = Settings(anonymized_telemetry=False)
 
 说明：`chroma --version` 显示的是 Chroma 自带服务端组件版本（1.4.4），与 Python 客户端版本 1.5.9 不同；嵌入式使用以 `chromadb.__version__` 为准。
 
+当前向量一路使用 `retrieval/embed.py` 的 `LocalHashEmbedder`：字符 bigram 经 CRC32 哈希到 512 维并做 L2 归一化，无需 Key；重排使用 `LocalOverlapReranker` 的词面重合打分。二者是可运行基线，不是语义模型，后续可替换为 bge 或云 API。
+
 ## 目录
 
 ```text
@@ -133,7 +148,7 @@ campus-guide/
 ├── kb/           # 知识层：解析、清洗、切块、建库
 ├── retrieval/    # 检索层：Chroma 客户端、嵌入、双路召回、重排、引用校验
 ├── agent/        # 编排层：路由、生成、会话、办事状态机、工具、API
-├── web/          # 入口层：Streamlit 四页界面与演示数据
+├── web/          # 入口层：Streamlit 主界面、管理后台与演示数据
 ├── eval/         # 评测脚本与报告
 ├── data/         # 原始文件、解析文本、评测集
 ├── docs/         # 接口契约与架构说明
