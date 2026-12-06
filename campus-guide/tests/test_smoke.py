@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""骨架冒烟测试：健康检查、已实现接口与仍未实现的接口。"""
+"""骨架冒烟测试：健康检查、已实现接口、管理员认证与仍为 501 的接口。"""
 from __future__ import annotations
 
 import pytest
@@ -44,12 +44,29 @@ def test_ask_returns_structured_answer() -> None:
     assert body["confidence"]["level"] in ("high", "medium", "low")
 
 
+def test_admin_login_token_and_logout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """登录签发 token，受保护接口校验 token，登出后失效。"""
+    monkeypatch.setenv("ADMIN_PASSWORD", "test-pass")
+    assert client.post("/api/admin/login", json={"password": "wrong"}).status_code == 401
+    login = client.post("/api/admin/login", json={"password": "test-pass"})
+    assert login.status_code == 200
+    token = login.json()["token"]
+    headers = {"X-Admin-Token": token}
+    assert client.get("/api/admin/tasks", headers=headers).status_code == 200
+    assert client.get("/api/admin/tasks").status_code == 401
+    assert client.post("/api/admin/logout", headers=headers).status_code == 200
+    assert client.get("/api/admin/tasks", headers=headers).status_code == 401
+
+
+def test_admin_ingest_requires_token() -> None:
+    """入库接口必须带管理员 token。"""
+    response = client.post("/api/ingest", json={"mode": "full"})
+    assert response.status_code == 401
+
+
 CASES = [
     ("get", "/api/tools/weather", {"params": {"city": "南宁"}}),
     ("post", "/api/feedback", {"json": {"msg_id": "m", "rating": "up"}}),
-    ("post", "/api/upload", {"files": {"file": ("a.txt", b"x", "text/plain")}}),
-    ("post", "/api/ingest", {"json": {"mode": "full"}}),
-    ("post", "/api/admin/login", {"json": {"password": "p"}}),
 ]
 
 

@@ -12,24 +12,16 @@
 - [X] 目录按技术层划分
 - [X] Docker Compose 只起后端
 
-## 待确认（不阻塞骨架）
+## 已确认决策（2026-12-06）
 
-8. `TODO(待确认)` 会话状态存哪里：内存 / JSON 文件 / SQLite。
-   - 影响：`agent/session.py`、多进程部署、办事向导多轮。
-9. `TODO(待确认)` 管理员认证方式：`.env` 口令 + Header，还是 OAuth2/JWT。
-   - 影响：`/api/admin/login`、`/api/upload`、`/api/ingest`。
-10. `TODO(待确认)` 评测集是否增加 `difficulty`、`matter_id` 等列。
-    - 影响：`data/eval/README.md`、`eval/run_eval.py`、评测看板。
-11. `TODO(待确认)` 评测看板数据来源：复用 `/api/stats` 还是新增 `/api/eval/summary`。
-    - 影响：接口契约与看板实现。
-12. `TODO(待确认)` 大文件是否提交 Git / 是否使用 Git LFS。
-    - 影响：`.gitignore`、仓库大小、评审克隆。
-13. `TODO(待确认)` 是否接入第二家大模型供应商作为兜底。
-    - 影响：`agent/llm.py`。
-14. `TODO(待确认)` 拍照 OCR 是否进入首版，是否保留 `/api/ocr`。
-    - 影响：入口层与接口数量。
-15. `TODO(待确认)` Docker Compose 是否需要同时起 Streamlit 服务。
-    - 影响：`docker-compose.yml`。
+8. 会话状态：先使用**内存字典**，适合当前单进程演示；多进程/持久化后续再换。
+9. 管理员认证：`.env` 的 `ADMIN_PASSWORD` + 请求头 `X-Admin-Token`。
+10. 评测集：在现有 7 列基础上增加 `difficulty`、`matter_id`。
+11. 评测看板：新增 `/api/eval/summary`，不复用 `/api/stats`。
+12. 原始资料：**不提交 Git**，`data/raw` 本地保留；旧版 `app/data/raw` 的 3 份小示例可供评审。
+13. 第二模型：暂不接，保持 DeepSeek + 无 Key 抽取式兜底。
+14. OCR：首版不做，不新增 `/api/ocr`。
+15. Docker：Compose **只起后端**，Streamlit 本地 `streamlit run` 启动。
 
 ## 实现清单
 
@@ -40,6 +32,7 @@
 - [X] `kb/chunk.py`：标题层级切块、13 字段元数据、稳定 ID
 - [X] `kb/build_all.py`：解析 → 清洗 → 切块 → 建索引
 - [X] Chroma 向量索引 + BM25 索引（本地哈希向量）
+- [X] 单文档增量入库、版本替代与禁用/切块预览
 
 ### 检索层
 
@@ -61,7 +54,9 @@
 - [ ] `agent/sop/matters/*.yaml`：差旅报销、校园卡补办、缓考
 - [ ] `agent/tools/`：天气、校历、电话、空教室
 - [X] `agent/api.py`：/api/search、/api/ask、/api/docs、/api/stats
-- [ ] `agent/api.py`：/api/tools、/api/feedback、/api/upload、/api/ingest、/api/admin/login
+- [X] `agent/api.py`：/api/admin/login、/api/admin/logout、/api/admin/tasks
+- [X] `agent/api.py`：/api/upload（异步）、/api/ingest、文档切块/禁用
+- [ ] `agent/api.py`：/api/tools、/api/feedback
 
 ### 入口层
 
@@ -76,7 +71,7 @@
 - [X] 左侧导航下方「最近通知」
 - [X] 演示模式开关与 `web/demo_data.py`
 - [X] 接真实 `/api/ask`、`/api/docs`、`/api/stats`
-- [ ] 接真实 `/api/upload`、`/api/ingest`、`/api/admin/login`
+- [X] 管理登录、知识库上传/任务/切块/禁用
 - [ ] 手机端自适应实测
 
 ### 评测
@@ -89,16 +84,17 @@
 
 - [ ] `.env` 配置加载
 - [ ] 请求日志与超时降级
-- [ ] 管理接口鉴权
+- [X] 管理接口鉴权
 - [ ] Docker 镜像实际构建验证
 - [ ] README 补“如何复现评测”
 
 ## 已知风险
 
-- 已完成验证：19 个 pytest 通过；示例文档 3 篇 / 16 块建库成功；有效问题高置信带出处，“游泳馆”正确拒答；前后端启动正常。
+- 已完成验证：18 个 pytest 通过；示例文档 3 篇 / 16 块建库成功；有效问题高置信带出处，“游泳馆”正确拒答；管理员登录、异步上传、版本替代、切块预览与禁用实测通过。
 - 系统默认 Python 3.14 可能缺少部分依赖轮子；本项目统一使用 `py -3.11` 创建的 `.venv`。
 - 解析与检索依赖（PyMuPDF、rank-bm25、python-docx、jieba）已安装。
 - 向量一路是本地字符哈希，重排是词面重合，二者不是语义模型；后续可替换为 bge 或云 API。
 - `DEEPSEEK_API_KEY` 尚未填写，当前走抽取式回答；填入 `campus-guide/.env` 后自动切换。
+- 管理员 token 存在进程内存，默认 8 小时有效，服务重启后需重新登录。
 - 示例文档已复制到 `data/raw/`（被 `.gitignore` 忽略，未提交）；正式校园资料仍需收集。
-- 办事向导、工具调用、上传/入库/管理认证、评测仍待实现。
+- 办事向导、工具调用（`/api/tools`）、反馈（`/api/feedback`）、评测仍待实现。

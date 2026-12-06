@@ -76,6 +76,9 @@ class HybridRetriever:
                 self.bm25 = None
 
     def _passes_filters(self, chunk: dict[str, Any], filters: dict[str, Any] | None) -> bool:
+        status = chunk.get("status")
+        if status and status != "有效":
+            return False
         if not filters:
             return True
         dept = filters.get("dept")

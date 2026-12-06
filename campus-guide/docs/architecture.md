@@ -72,8 +72,10 @@ Chroma 向量库 + BM25 索引
 - 知识层：`parse` / `clean` / `chunk` / `build_all` 已实现；示例文档 3 篇切出 16 块。
 - 检索层：`LocalHashEmbedder`（字符 bigram 哈希向量）+ BM25 + RRF + `LocalOverlapReranker` 词面重排；Chroma 持久化。
 - 编排层：规则路由、材料约束生成、无 Key 抽取式兜底、逐句引用校验、拒答阈值。
-- 接口：`/api/search`、`/api/ask`、`/api/docs`、`/api/stats` 已实现；其余 5 个仍为 501。
-- 前端：主界面 3 页 + 管理后台 4 模块；空态已接真实 ask/docs/stats，演示模式使用 `web/demo_data.py`。
+- 管理认证：`.env ADMIN_PASSWORD` + 内存 token（8h）+ `X-Admin-Token`。
+- 知识库管理：异步上传任务、单文档增量索引、同标题自动版本替代、禁用/切块预览。
+- 接口：检索问答、管理登录/登出/任务、上传/入库、文档切块/禁用已实现；`/api/tools`、`/api/feedback` 仍为 501。
+- 前端：主界面 3 页 + 管理后台 4 模块；空态已接真实 ask/docs/stats/upload/tasks，演示模式使用 `web/demo_data.py`。
 
 ## 目录与分工映射
 

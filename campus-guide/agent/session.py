@@ -22,7 +22,7 @@ class SessionState(TypedDict):
 class SessionStore(Protocol):
     """会话状态读写契约。
 
-    TODO(待确认): 使用内存、JSON 文件还是 SQLite，见 TODO.md 第 8 项。
+    已确认（2026-12-06）：先用内存字典，适合单进程演示；多进程/持久化后续再换。
     """
 
     def get(self, session_id: str) -> SessionState | None:

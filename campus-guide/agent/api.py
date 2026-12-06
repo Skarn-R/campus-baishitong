@@ -8,18 +8,22 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import threading
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from agent.generate import AnswerGenerator
 from agent.llm import load_llm_from_env
 from agent.router import IntentRouter
+from kb import manage
+from kb.build_all import build_knowledge_base
 from retrieval.embed import LocalHashEmbedder
 from retrieval.hybrid import HybridRetriever
 from retrieval.rerank import LocalOverlapReranker
@@ -193,6 +197,10 @@ class DocInfo(BaseModel):
     chunks: int
     effective_date: str | None = None
     status: str | None = None
+    original_file: str | None = None
+    audience: list[str] = Field(default_factory=list)
+    superseded_by: str | None = None
+    uploaded_at: str | None = None
 
 
 class DocsResponse(BaseModel):
@@ -239,9 +247,79 @@ class LoginResponse(BaseModel):
     expires_in: int
 
 
+class TaskInfo(BaseModel):
+    """入库任务信息。"""
+
+    task_id: str
+    status: str
+    progress: int = 0
+    file: str
+    title: str | None = None
+    message: str | None = None
+    created_at: str
+    finished_at: str | None = None
+
+
+class TaskListResponse(BaseModel):
+    """入库任务列表。"""
+
+    tasks: list[TaskInfo] = Field(default_factory=list)
+
+
+class DocChunk(BaseModel):
+    """文档切块预览。"""
+
+    chunk_id: str
+    page: int | None = None
+    section_path: str = ""
+    text: str
+    status: str = "有效"
+
+
+class DocChunksResponse(BaseModel):
+    """文档切块列表。"""
+
+    doc_id: str
+    chunks: list[DocChunk] = Field(default_factory=list)
+
+
+class DisableResponse(BaseModel):
+    """禁用文档响应。"""
+
+    ok: bool = True
+    doc_id: str
+
+
+class LogoutResponse(BaseModel):
+    """登出响应。"""
+
+    ok: bool = True
+
+
 # ---------------------------------------------------------------------------
 # 依赖与辅助
 # ---------------------------------------------------------------------------
+_TOKEN_LOCK = threading.Lock()
+_TOKENS: dict[str, float] = {}
+
+
+def _token_ttl() -> int:
+    raw = os.environ.get("ADMIN_TOKEN_TTL_SECONDS", "").strip()
+    return int(raw) if raw.isdigit() else 28800
+
+
+def _issue_token() -> tuple[str, int]:
+    ttl = max(60, _token_ttl())
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    with _TOKEN_LOCK:
+        for key, expiry in list(_TOKENS.items()):
+            if expiry < now:
+                _TOKENS.pop(key, None)
+        _TOKENS[token] = now + ttl
+    return token, ttl
+
+
 def require_admin(
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
 ) -> None:
@@ -250,14 +328,20 @@ def require_admin(
     Args:
         x_admin_token: 请求头 X-Admin-Token。
 
-    Returns:
-        无。
-
     Raises:
-        HTTPException: 501，管理员认证尚未实现。
+        HTTPException: 503 未配置口令；401 缺少或无效令牌。
     """
-    # TODO(待确认): 认证方式见 TODO.md 第 9 项
-    raise HTTPException(status_code=501, detail="管理员认证尚未实现")
+    password = os.environ.get("ADMIN_PASSWORD", "").strip()
+    if not password:
+        raise HTTPException(status_code=503, detail="未配置 ADMIN_PASSWORD")
+    if not x_admin_token:
+        raise HTTPException(status_code=401, detail="缺少 X-Admin-Token")
+    now = time.time()
+    with _TOKEN_LOCK:
+        expiry = _TOKENS.get(x_admin_token)
+        if not expiry or expiry < now:
+            _TOKENS.pop(x_admin_token, None)
+            raise HTTPException(status_code=401, detail="令牌无效或已过期")
 
 
 def _not_implemented(feature: str) -> HTTPException:
@@ -339,6 +423,72 @@ def _confidence_reason(level: str) -> str:
         "medium": "材料部分支撑，需要推断",
         "low": "材料支撑不足",
     }.get(level, "材料部分支撑")
+
+
+_TASKS: dict[str, dict[str, Any]] = {}
+_TASK_LOCK = threading.Lock()
+
+
+def _create_task(file_name: str, title: str | None) -> str:
+    task_id = f"t_{uuid.uuid4().hex[:12]}"
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _TASK_LOCK:
+        _TASKS[task_id] = {
+            "task_id": task_id,
+            "status": "排队中",
+            "progress": 0,
+            "file": file_name,
+            "title": title,
+            "message": None,
+            "created_at": now,
+            "finished_at": None,
+        }
+    return task_id
+
+
+def _update_task(task_id: str, **fields: Any) -> None:
+    with _TASK_LOCK:
+        task = _TASKS.get(task_id)
+        if task:
+            task.update(fields)
+
+
+def _task_list() -> list[dict[str, Any]]:
+    with _TASK_LOCK:
+        return [
+            dict(task)
+            for task in sorted(_TASKS.values(), key=lambda item: item["created_at"], reverse=True)
+        ]
+
+
+def _reload_state() -> None:
+    with _LOCK:
+        _STATE.clear()
+    get_state()
+
+
+def _run_ingest_task(task_id: str, path: Path, meta: dict[str, Any]) -> None:
+    _update_task(task_id, status="解析中", progress=10)
+    try:
+        result = manage.ingest_document(path, meta)
+        message = f"新增 {result['chunks']} 块"
+        if result["superseded"]:
+            message += f"，替代 {len(result['superseded'])} 个旧版本"
+        _update_task(
+            task_id,
+            status="已完成",
+            progress=100,
+            message=message,
+            finished_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        _reload_state()
+    except Exception as exc:  # noqa: BLE001
+        _update_task(
+            task_id,
+            status="失败",
+            message=str(exc),
+            finished_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -553,50 +703,67 @@ def stats() -> StatsResponse:
     "/api/upload",
     response_model=UploadResponse,
     summary="上传文档",
-    responses=NOT_IMPLEMENTED,
     dependencies=[Depends(require_admin)],
 )
 def upload(
     file: UploadFile = File(...),
-    dept: str | None = None,
-    effective_date: str | None = None,
+    dept: str = Form(...),
+    effective_date: str = Form(...),
+    title: str | None = Form(default=None),
+    audience: str | None = Form(default=None),
+    source_url: str | None = Form(default=None),
 ) -> UploadResponse:
-    """保存上传文件并创建入库任务。
-
-    Args:
-        file: 上传的原始文件。
-        dept: 发布部门。
-        effective_date: 生效日期。
-
-    Returns:
-        入库任务标识。
-
-    Raises:
-        HTTPException: 501，尚未实现。
-    """
-    raise _not_implemented("文档上传")
+    """保存上传文件并创建后台入库任务。"""
+    if not dept.strip():
+        raise HTTPException(status_code=400, detail="dept 不能为空")
+    if not effective_date.strip():
+        raise HTTPException(status_code=400, detail="effective_date 不能为空")
+    try:
+        datetime.strptime(effective_date.strip(), "%Y-%m-%d")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="effective_date 需为 YYYY-MM-DD") from exc
+    name = file.filename or "upload.bin"
+    if Path(name).suffix.lower() not in (".pdf", ".docx", ".txt", ".md"):
+        raise HTTPException(status_code=400, detail="仅支持 pdf/docx/txt/md")
+    data = file.file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="文件是空的")
+    path = manage.save_upload(name, data)
+    meta = {
+        "original_file": name,
+        "dept": dept.strip(),
+        "effective_date": effective_date.strip(),
+        "title": (title or "").strip() or None,
+        "audience": audience,
+        "source_url": (source_url or "").strip() or None,
+    }
+    task_id = _create_task(path.name, meta["title"] or path.stem)
+    threading.Thread(target=_run_ingest_task, args=(task_id, path, meta), daemon=True).start()
+    return UploadResponse(ok=True, task_id=task_id)
 
 
 @app.post(
     "/api/ingest",
     response_model=IngestResponse,
     summary="重新入库",
-    responses=NOT_IMPLEMENTED,
     dependencies=[Depends(require_admin)],
 )
 def ingest(req: IngestRequest) -> IngestResponse:
-    """扫描原始目录并重建知识库。
-
-    Args:
-        req: 入库模式与是否试跑。
-
-    Returns:
-        入库后的文档数与块数。
-
-    Raises:
-        HTTPException: 501，尚未实现。
-    """
-    raise _not_implemented("知识库入库")
+    """扫描原始目录并重建知识库。"""
+    result = build_knowledge_base(
+        raw_dir=DATA_DIR / "raw",
+        parsed_dir=DATA_DIR / "parsed",
+        chunks_path=DATA_DIR / "chunks.jsonl",
+        mode=req.mode,
+        dry_run=req.dry_run,
+    )
+    if not req.dry_run:
+        _reload_state()
+    return IngestResponse(
+        ok=True,
+        docs=int(result["docs"]),
+        chunks=int(result["chunks"]),
+    )
 
 
 @app.get(
@@ -617,6 +784,10 @@ def docs() -> DocsResponse:
             chunks=int(doc.get("chunks", 0)),
             effective_date=doc.get("effective_date"),
             status=doc.get("status", "有效"),
+            original_file=doc.get("original_file"),
+            audience=doc.get("audience", []),
+            superseded_by=doc.get("superseded_by"),
+            uploaded_at=doc.get("uploaded_at"),
         )
         for doc in meta.get("docs", [])
     ]
@@ -628,6 +799,73 @@ def docs() -> DocsResponse:
     )
 
 
+@app.get(
+    "/api/admin/tasks",
+    response_model=TaskListResponse,
+    summary="入库任务列表",
+    dependencies=[Depends(require_admin)],
+)
+def admin_tasks() -> TaskListResponse:
+    """返回最近的入库任务。"""
+    return TaskListResponse(tasks=[TaskInfo(**task) for task in _task_list()])
+
+
+@app.get(
+    "/api/admin/tasks/{task_id}",
+    response_model=TaskInfo,
+    summary="入库任务详情",
+    dependencies=[Depends(require_admin)],
+)
+def admin_task(task_id: str) -> TaskInfo:
+    """返回单个入库任务。"""
+    for task in _task_list():
+        if task["task_id"] == task_id:
+            return TaskInfo(**task)
+    raise HTTPException(status_code=404, detail="任务不存在")
+
+
+@app.get(
+    "/api/docs/{doc_id}/chunks",
+    response_model=DocChunksResponse,
+    summary="文档切块预览",
+    dependencies=[Depends(require_admin)],
+)
+def doc_chunks(doc_id: str) -> DocChunksResponse:
+    """返回指定文档的全部知识块。"""
+    if not any(doc.get("doc_id") == doc_id for doc in _load_docs().get("docs", [])):
+        raise HTTPException(status_code=404, detail="文档不存在")
+    chunks = manage.get_doc_chunks(doc_id)
+    return DocChunksResponse(
+        doc_id=doc_id,
+        chunks=[
+            DocChunk(
+                chunk_id=chunk["chunk_id"],
+                page=chunk.get("page"),
+                section_path=chunk.get("section_path", ""),
+                text=chunk.get("text", ""),
+                status=chunk.get("status", "有效"),
+            )
+            for chunk in chunks
+        ],
+    )
+
+
+@app.post(
+    "/api/docs/{doc_id}/disable",
+    response_model=DisableResponse,
+    summary="禁用文档",
+    dependencies=[Depends(require_admin)],
+)
+def disable_doc(doc_id: str) -> DisableResponse:
+    """把文档标为已失效并从检索中排除。"""
+    try:
+        manage.disable_document(doc_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="文档不存在") from exc
+    _reload_state()
+    return DisableResponse(ok=True, doc_id=doc_id)
+
+
 # ---------------------------------------------------------------------------
 # 管理端登录
 # ---------------------------------------------------------------------------
@@ -635,18 +873,28 @@ def docs() -> DocsResponse:
     "/api/admin/login",
     response_model=LoginResponse,
     summary="管理员登录",
-    responses=NOT_IMPLEMENTED,
 )
 def admin_login(req: LoginRequest) -> LoginResponse:
-    """用管理端口令换取访问令牌。
+    """用管理端口令换取访问令牌。"""
+    password = os.environ.get("ADMIN_PASSWORD", "").strip()
+    if not password:
+        raise HTTPException(status_code=503, detail="未配置 ADMIN_PASSWORD")
+    if not secrets.compare_digest(req.password, password):
+        raise HTTPException(status_code=401, detail="管理员口令错误")
+    token, ttl = _issue_token()
+    return LoginResponse(token=token, expires_in=ttl)
 
-    Args:
-        req: 管理员口令。
 
-    Returns:
-        令牌与有效期。
-
-    Raises:
-        HTTPException: 501，尚未实现。
-    """
-    raise _not_implemented("管理员登录")
+@app.post(
+    "/api/admin/logout",
+    response_model=LogoutResponse,
+    summary="管理员登出",
+    dependencies=[Depends(require_admin)],
+)
+def admin_logout(
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+) -> LogoutResponse:
+    """撤销当前管理员令牌。"""
+    with _TOKEN_LOCK:
+        _TOKENS.pop(x_admin_token or "", None)
+    return LogoutResponse()

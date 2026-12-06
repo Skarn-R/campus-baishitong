@@ -19,6 +19,11 @@ EXPECTED_PATHS = {
     "/api/ingest",
     "/api/docs",
     "/api/admin/login",
+    "/api/admin/logout",
+    "/api/admin/tasks",
+    "/api/admin/tasks/{task_id}",
+    "/api/docs/{doc_id}/chunks",
+    "/api/docs/{doc_id}/disable",
 }
 
 

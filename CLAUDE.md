@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 “校园百事通”是一个面向桂电南宁研究院师生的 RAG 校园事务智能体，参加“弘毅杯”AI 创新实践大赛。仓库里有两套实现，先分清再动手：
 
-- `campus-guide/` — **当前开发目标**：FastAPI + Streamlit + Chroma 的最小 RAG 闭环。`/api/search`、`/api/ask`、`/api/docs`、`/api/stats` 已实现；办事向导、工具、上传/入库/管理认证、评测仍待实现。
+- `campus-guide/` — **当前开发目标**：FastAPI + Streamlit + Chroma 的 RAG 应用。检索问答、管理员认证与知识库管理已实现；办事向导、工具调用、反馈与评测仍待实现。
 - `app/` — **可运行的旧版 MVP**：零第三方依赖的 Python 标准库 HTTP 服务，BM25 + 字面 TF-IDF 双路召回、DeepSeek 可选、原生 HTML 界面。用它作为行为参考和演示兜底，不要把它当作新架构继续扩展。
 - `prototype/index.html` — 静态设计稿，只能点击切页，没有后端。
 - `_work/` — 生成需求文档与示意图的脚本，不属于运行时。
@@ -130,10 +130,12 @@ kb/parse.py · kb/clean.py · kb/chunk.py
 关键约定：
 
 - `agent/api.py` 是接口契约的唯一来源，Pydantic 请求/响应模型与路由都在这里；改动字段必须同步 `docs/api.md`。
-- 10 个接口：`/api/health`、`/api/search`、`/api/ask`、`/api/tools/{name}`、`/api/feedback`、`/api/stats`、`/api/upload`、`/api/ingest`、`/api/docs`、`/api/admin/login`。其中 search/ask/docs/stats 已实现，其余仍返回 501。
+- 10 个基础接口 + 5 个管理接口：search/ask/docs/stats/upload/ingest/admin login/logout/tasks/task detail/docs chunks/disable 已实现；`/api/tools/{name}` 与 `/api/feedback` 仍返回 501。
 - `kb/chunk.py` 定义 13 字段 `ChunkMetadata`，是知识库、检索、引用、评测共用的数据结构。
 - `retrieval/store.py` 是 Chroma 的唯一入口：加载 `campus-guide/.env`、创建 `PersistentClient`、关闭匿名遥测，默认目录 `data/chroma`。Chroma 为嵌入式使用，不需要单独启动服务。
 - `retrieval/embed.py` 当前使用 `LocalHashEmbedder`（字符 bigram 哈希到 512 维），`retrieval/rerank.py` 使用 `LocalOverlapReranker` 词面打分；二者是可运行基线，不是语义模型，后续可替换为 bge 或云 API。
+- 管理认证：`.env` 的 `ADMIN_PASSWORD`；`POST /api/admin/login` 签发内存 token（默认 8 小时），上传/入库/任务/切块/禁用校验 `X-Admin-Token`。
+- 知识库管理：上传要求 `dept` 与 `effective_date`，后台线程异步入库；同标题且新日期更晚时旧版标记“已被替代”；禁用只标记“已失效”并从检索排除，不物理删除。
 - `web/app.py` 主界面三页：对话、办事向导、管理后台；进入管理后台后左侧栏切换为后台导航（概览 / 知识库管理 / 入库任务 / 评测看板），并提供“返回主界面”。主界面导航下方显示「最近通知」；默认空态调用真实 HTTP，左侧「演示模式」使用 `web/demo_data.py` 的本地示例数据。
 - 一次 `/api/ask` 的目标链路：意图路由（qa/procedure/chitchat/invalid）→ 检索 → 生成 → 逐句引用校验 → 三档置信度/拒答 → 结构化回答卡片。
 - 数据流：`data/raw` → 解析（保留页码）→ 清洗 → 切块（400—600 字、重叠 80 字）→ Chroma + BM25 → 检索 → 编排。
@@ -149,7 +151,7 @@ kb/parse.py · kb/clean.py · kb/chunk.py
 
 - 用户可见文案、文档、注释统一使用中文。
 - 最小闭环已实现；新增功能按模块实现，未实现的函数保留 `TODO: 待实现` + `raise NotImplementedError`，对应接口返回 501。
-- 需求文档中未确定的事项标为 `TODO(待确认)`，先看 `campus-guide/TODO.md`，不要自行臆测。当前待确认包括：会话存储、管理认证、评测集列名、看板数据源、大文件入库、第二模型供应商、OCR、Docker 前端服务。
+- 已确认（2026-12-06）：会话用内存字典；管理认证用 `.env` 口令 + `X-Admin-Token`；评测集增加 `difficulty`/`matter_id`；评测看板走 `/api/eval/summary`；原始资料不入库；只接 DeepSeek；首版不做 OCR；Docker 只起后端。未确定事项先看 `campus-guide/TODO.md`，不要自行臆测。
 - `campus-guide/.env`、`.venv`、`data/chroma`、`data/raw` 内容、`data/chunks.jsonl`、`data/docs.json` 均被忽略，不要提交。仓库中只保留 `.env.example`。
 - 演示数据只放在 `web/demo_data.py`，通过「演示模式」启用；默认空态和提交代码里不要混入业务假数据。
 - 示例文档可复制到 `campus-guide/data/raw` 做本地验证，但该目录被忽略、不得提交；正式资料仍需替换。

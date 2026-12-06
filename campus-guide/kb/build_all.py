@@ -30,6 +30,13 @@ def _guess_dept(path: Path) -> str:
     return prefix
 
 
+def _load_existing_docs(chunks_path: Path) -> dict:
+    path = chunks_path.parent / "docs.json"
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def _write_parsed(parsed_dir: Path, doc_id: str, pages: list[dict]) -> None:
     parsed_dir.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
@@ -101,6 +108,9 @@ def build_knowledge_base(
     all_chunks: list[dict] = []
     docs: list[dict] = []
     errors: list[dict] = []
+    existing_docs = {
+        doc.get("file"): doc for doc in _load_existing_docs(chunks_path).get("docs", [])
+    }
 
     for path in files:
         try:
@@ -109,13 +119,23 @@ def build_knowledge_base(
             if len(full_text.strip()) < 20:
                 raise RuntimeError("解析后没有有效文字")
             doc_id = build_doc_id(path, path.read_bytes())
+            old = existing_docs.get(path.name, {})
+            title = old.get("title") or _guess_title(path, full_text)
+            dept = old.get("dept") or _guess_dept(path)
+            effective_date = old.get("effective_date")
+            audience = old.get("audience", [])
+            source_url = old.get("source_url")
+            status = old.get("status", "有效")
+            superseded_by = old.get("superseded_by")
             meta = {
                 "doc_id": doc_id,
-                "doc_title": _guess_title(path, full_text),
-                "dept": _guess_dept(path),
-                "effective_date": None,
-                "audience": [],
-                "source_url": None,
+                "doc_title": title,
+                "dept": dept,
+                "effective_date": effective_date,
+                "audience": audience,
+                "source_url": source_url,
+                "status": status,
+                "superseded_by": superseded_by,
             }
             chunks = chunk_document(pages, meta, chunk_size=400, overlap=80)
             all_chunks.extend(chunks)
@@ -123,12 +143,19 @@ def build_knowledge_base(
                 {
                     "doc_id": doc_id,
                     "file": path.name,
-                    "title": meta["doc_title"],
-                    "dept": meta["dept"],
+                    "original_file": old.get("original_file", path.name),
+                    "title": title,
+                    "dept": dept,
+                    "effective_date": effective_date,
+                    "audience": audience,
+                    "source_url": source_url,
                     "chars": len(full_text),
                     "pages": len(pages),
                     "chunks": len(chunks),
                     "ext": path.suffix.lower(),
+                    "status": status,
+                    "superseded_by": superseded_by,
+                    "uploaded_at": old.get("uploaded_at"),
                 }
             )
             if not dry_run:

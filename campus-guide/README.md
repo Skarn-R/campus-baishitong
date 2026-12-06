@@ -7,14 +7,22 @@
 ## 当前状态
 
 - `GET /api/health` 返回 `200`。
-- 已实现：`/api/search`、`/api/ask`、`/api/docs`、`/api/stats`。
-- 仍返回 `501`：`/api/tools/{name}`、`/api/feedback`、`/api/upload`、`/api/ingest`、`/api/admin/login`。
+- 已实现：`/api/search`、`/api/ask`、`/api/docs`、`/api/stats`、`/api/upload`、`/api/ingest`、`/api/admin/login`、`/api/admin/logout`、`/api/admin/tasks`、文档切块预览与禁用。
+- 仍返回 `501`：`/api/tools/{name}`、`/api/feedback`。
 - Streamlit 1.68.0 已安装。主界面三页：对话 / 办事向导 / 管理后台。
 - 管理后台为独立侧栏界面，含四个模块：概览 / 知识库管理 / 入库任务 / 评测看板；可“返回主界面”。
 - 空态进入管理后台先显示管理员登录；演示模式直接进入后台。
 - 左侧导航下方新增“最近通知”；演示模式显示示例通知，空态显示通知接口未接入。
 - 左侧提供“演示模式”开关：默认空态调用真实接口；开启后使用本地示例数据。
 - 建库命令行已实现；评测命令行仍为 TODO。
+
+## 管理后台
+
+- 登录：在 `campus-guide/.env` 设置 `ADMIN_PASSWORD`；`POST /api/admin/login` 返回 token，默认 8 小时有效，后续请求带 `X-Admin-Token`。
+- 知识库管理：上传支持 `.pdf/.docx/.txt/.md`，部门与生效日期必填；上传后创建**异步入库任务**。
+- 文档列表：显示部门、页数、块数、生效日期与状态；支持切块预览和“禁用/标记失效”。
+- 版本治理：同标题且新文件生效日期更晚时，旧版自动标记为“已被替代”并写 `superseded_by`。
+- 增量索引：上传只重建该文档的块与向量；`POST /api/ingest` 提供全量重建。
 
 ## 环境要求
 
@@ -108,7 +116,7 @@ python -m eval.run_eval --help
 - 建库命令可直接执行（先放入 `data/raw/` 文件）；
 - 评测命令仍只显示帮助，执行时提示尚未实现。
 
-已验证（2026-12-06）：`compileall` 通过；19 个 pytest 通过；示例文档 3 篇 / 16 块建库成功（Chroma + BM25）；`/api/ask` 对有效问题返回 `high` 与 5 条出处，对“学校游泳馆几点开门”返回 `low` 与 0 条出处；`/api/docs`、`/api/stats` 返回真实数据；前后端启动后健康检查分别为 200 / ok。
+已验证（2026-12-06）：`compileall` 通过；18 个 pytest 通过；示例文档 3 篇 / 16 块建库成功（Chroma + BM25）；`/api/ask` 对有效问题返回 `high` 与 5 条出处，对“学校游泳馆几点开门”返回 `low` 与 0 条出处；管理员登录、异步上传、版本替代、切块预览与禁用流程实测通过；前后端启动后健康检查分别为 200 / ok。
 
 ## Docker
 

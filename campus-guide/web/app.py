@@ -115,17 +115,24 @@ div[data-testid="stChatInput"]{border-radius:14px;}
 """
 
 
-def api_request(method: str, path: str, **kwargs: Any) -> tuple[int, Any]:
+def api_request(method: str, path: str, admin: bool = False, **kwargs: Any) -> tuple[int, Any]:
     """调用后端接口并统一处理连接错误。
 
     Args:
         method: HTTP 方法。
         path: 以 /api 开头的接口路径。
+        admin: 是否附带 X-Admin-Token。
         **kwargs: 传给 httpx 的请求参数。
 
     Returns:
         (状态码, 解析后的 JSON 或文本)；连接失败时状态码为 0。
     """
+    headers = dict(kwargs.pop("headers", {}) or {})
+    token = st.session_state.get("admin_token")
+    if admin and token:
+        headers["X-Admin-Token"] = token
+    if headers:
+        kwargs["headers"] = headers
     try:
         with httpx.Client(base_url=API_BASE_URL, timeout=3.0) as client:
             response = client.request(method, path, **kwargs)
@@ -453,63 +460,122 @@ def render_admin_overview() -> None:
 
 
 def render_admin_kb() -> None:
-    """管理后台 · 知识库管理：上传、重新入库与文档列表。"""
+    """管理后台 · 知识库管理：上传、元数据、重建、文档与切块。"""
     demo = st.session_state.get("demo_mode", False)
-    st.markdown('<div class="cg-section">上传资料</div>', unsafe_allow_html=True)
     if demo:
-        st.caption("演示模式不会写入真实知识库；以下为后台界面示例。")
-    else:
-        st.caption("支持 .pdf / .docx / .txt / .md；上传后由后端解析、切块、写入 Chroma 与 BM25。")
+        st.caption("演示模式：不会写入真实知识库；以下为示例文档。")
+        st.dataframe(DEMO_DOCS, width="stretch", hide_index=True)
+        return
+
+    st.markdown('<div class="cg-section">上传资料</div>', unsafe_allow_html=True)
+    st.caption("支持 .pdf / .docx / .txt / .md；部门与生效日期必填，标题留空自动提取。")
     uploaded = st.file_uploader(
         "选择文件", type=["pdf", "docx", "txt", "md"], label_visibility="collapsed"
     )
-    c1, c2 = st.columns([1, 3])
+    c1, c2 = st.columns(2)
     with c1:
-        if st.button("上传并入库", width="stretch", disabled=demo or uploaded is None):
-            if uploaded is not None:
-                files = {
-                    "file": (
-                        uploaded.name,
-                        uploaded.getvalue(),
-                        uploaded.type or "application/octet-stream",
-                    )
-                }
-                status, data = api_request("POST", "/api/upload", files=files)
-                if status == 200:
-                    st.success(f"已上传：{uploaded.name}")
-                elif status == 501:
-                    st.warning("后端上传接口尚未实现（501）。")
-                else:
-                    st.error(f"上传失败：{status} {data}")
+        dept = st.text_input("发布部门 *", key="upload_dept")
+        title = st.text_input("文档标题（可选）", key="upload_title")
     with c2:
-        if st.button("重新入库", disabled=demo):
-            status, data = api_request("POST", "/api/ingest", json={"mode": "full"})
-            if status == 501:
-                st.warning("后端入库接口尚未实现（501）。")
-            elif status == 200:
-                st.success("入库完成")
-            else:
-                st.error(f"入库失败：{status} {data}")
+        effective_date = st.text_input("生效日期 *（YYYY-MM-DD）", key="upload_date")
+        audience = st.text_input("适用人群（可选，逗号分隔）", key="upload_audience")
+    source_url = st.text_input("来源链接（可选）", key="upload_source")
 
-    if demo:
-        st.markdown('<div class="cg-section">知识库 · 文档（演示数据）</div>', unsafe_allow_html=True)
-        st.dataframe(DEMO_DOCS, width="stretch", hide_index=True)
-        st.caption("演示数据仅用于界面验收；真实列表来自 GET /api/docs。")
-        return
+    can_upload = uploaded is not None and bool(dept.strip()) and bool(effective_date.strip())
+    if st.button("上传并入库", width="stretch", disabled=not can_upload):
+        files = {
+            "file": (
+                uploaded.name,
+                uploaded.getvalue(),
+                uploaded.type or "application/octet-stream",
+            )
+        }
+        form = {
+            "dept": dept.strip(),
+            "effective_date": effective_date.strip(),
+        }
+        if title.strip():
+            form["title"] = title.strip()
+        if audience.strip():
+            form["audience"] = audience.strip()
+        if source_url.strip():
+            form["source_url"] = source_url.strip()
+        status, data = api_request("POST", "/api/upload", admin=True, files=files, data=form)
+        if status == 200 and isinstance(data, dict):
+            st.success(f"已创建入库任务：{data.get('task_id')}，请到“入库任务”查看进度。")
+        elif status == 401:
+            st.error("登录已过期，请重新登录。")
+        elif status == 503:
+            st.error("后端未配置 ADMIN_PASSWORD。")
+        else:
+            st.error(f"上传失败：{status} {data}")
+
+    if st.button("全量重新入库", width="stretch"):
+        status, data = api_request("POST", "/api/ingest", admin=True, json={"mode": "full"})
+        if status == 200 and isinstance(data, dict):
+            st.success(f"重建完成：{data.get('docs', '?')} 篇 / {data.get('chunks', '?')} 块")
+            st.rerun()
+        elif status == 401:
+            st.error("登录已过期，请重新登录。")
+        else:
+            st.error(f"入库失败：{status} {data}")
 
     st.code("data/raw → parse → clean → chunk → Chroma + BM25", language="text")
     status, data = api_request("GET", "/api/docs")
     st.markdown('<div class="cg-section">知识库 · 文档</div>', unsafe_allow_html=True)
-    if status == 200 and isinstance(data, dict):
-        docs = data.get("docs", [])
-        if docs:
-            st.dataframe(docs, width="stretch", hide_index=True)
+    if status != 200 or not isinstance(data, dict):
+        st.error(f"无法获取文档列表：{status} {data}")
+        return
+    docs = data.get("docs", [])
+    if not docs:
+        st.info("知识库为空。上传文件后等待入库任务完成。")
+        return
+
+    display = [
+        {**doc, "audience": "、".join(doc.get("audience") or [])}
+        for doc in docs
+    ]
+    st.dataframe(display, width="stretch", hide_index=True)
+
+    options = {f"{doc.get('title', '')}（{doc.get('doc_id', '')}）": doc for doc in docs}
+    choice = st.selectbox("选择文档进行操作", list(options))
+    selected = options[choice]
+    doc_id = selected.get("doc_id", "")
+
+    if st.button("查看切块"):
+        chunk_status, chunk_data = api_request(
+            "GET", f"/api/docs/{doc_id}/chunks", admin=True
+        )
+        if chunk_status == 200 and isinstance(chunk_data, dict):
+            st.session_state.preview_doc = doc_id
+            st.session_state.preview_chunks = chunk_data.get("chunks", [])
+        elif chunk_status == 401:
+            st.error("登录已过期，请重新登录。")
         else:
-            st.info("知识库为空。上传文件后重新入库。")
-    elif status == 501:
-        st.info("后端文档列表接口尚未实现（501）。")
-    else:
-        st.error(f"无法获取文档列表：{data}")
+            st.error(f"获取切块失败：{chunk_status} {chunk_data}")
+
+    if st.session_state.get("preview_doc") == doc_id:
+        chunks = st.session_state.get("preview_chunks", [])
+        st.caption(f"共 {len(chunks)} 块")
+        for chunk in chunks:
+            label = f"{chunk.get('chunk_id')} · {chunk.get('section_path') or '正文'} · {chunk.get('status', '有效')}"
+            with st.expander(label):
+                st.write(chunk.get("text", ""))
+
+    confirm = st.checkbox(
+        "我确认禁用该文档（不会物理删除原文）", key=f"confirm_disable_{doc_id}"
+    )
+    if st.button("禁用文档", disabled=not confirm):
+        disable_status, disable_data = api_request(
+            "POST", f"/api/docs/{doc_id}/disable", admin=True
+        )
+        if disable_status == 200:
+            st.success("文档已标记为已失效，并已从检索中排除。")
+            st.rerun()
+        elif disable_status == 401:
+            st.error("登录已过期，请重新登录。")
+        else:
+            st.error(f"禁用失败：{disable_status} {disable_data}")
 
 
 def render_admin_tasks() -> None:
@@ -517,10 +583,23 @@ def render_admin_tasks() -> None:
     if st.session_state.get("demo_mode"):
         st.markdown('<div class="cg-section">入库任务（演示数据）</div>', unsafe_allow_html=True)
         st.dataframe(DEMO_TASKS, width="stretch", hide_index=True)
-        st.caption("演示数据仅用于界面验收；真实任务列表等待后端接口。")
+        st.caption("演示数据仅用于界面验收；真实任务列表来自 /api/admin/tasks。")
         return
+
     st.markdown('<div class="cg-section">入库任务</div>', unsafe_allow_html=True)
-    st.info("后端入库任务列表接口尚未实现（501）。当前可通过“知识库管理 → 重新入库”触发同步入库。")
+    if st.button("刷新任务"):
+        st.rerun()
+    status, data = api_request("GET", "/api/admin/tasks", admin=True)
+    if status == 200 and isinstance(data, dict):
+        tasks = data.get("tasks", [])
+        if tasks:
+            st.dataframe(tasks, width="stretch", hide_index=True)
+        else:
+            st.info("还没有入库任务。上传文档后这里会显示解析与建索引进度。")
+    elif status == 401:
+        st.warning("登录已过期，请重新登录。")
+    else:
+        st.error(f"无法获取任务：{status} {data}")
 
 
 def render_admin_eval() -> None:
@@ -554,11 +633,14 @@ def render_admin() -> None:
         password = st.text_input("管理端口令", type="password")
         if st.button("进入管理后台"):
             status, data = api_request("POST", "/api/admin/login", json={"password": password})
-            if status == 200:
+            if status == 200 and isinstance(data, dict):
+                st.session_state.admin_token = data.get("token")
                 st.session_state.admin_ok = True
                 st.rerun()
-            elif status == 501:
-                st.warning("后端管理员认证尚未实现（501）。打开左侧演示模式可查看后台界面。")
+            elif status == 503:
+                st.error("后端未配置 ADMIN_PASSWORD，请在 .env 设置后重启服务。")
+            elif status == 401:
+                st.error("管理员口令错误。")
             else:
                 st.error(f"登录失败：{status or '连接失败'} {data}")
         return
@@ -576,6 +658,9 @@ def render_admin() -> None:
 def _on_demo_change() -> None:
     """切换演示模式时清空会话，避免演示数据混入空态。"""
     st.session_state.messages = []
+    if not st.session_state.demo_mode:
+        st.session_state.admin_ok = False
+        st.session_state.admin_token = None
 
 
 def _render_brand(subtitle: str) -> None:
@@ -677,6 +762,13 @@ def render_admin_sidebar() -> None:
     else:
         st.sidebar.caption("请先在主界面完成管理员登录")
 
+    if st.session_state.get("admin_ok") and not demo:
+        if st.sidebar.button("退出登录", width="stretch"):
+            api_request("POST", "/api/admin/logout", admin=True)
+            st.session_state.admin_ok = False
+            st.session_state.admin_token = None
+            st.rerun()
+
     _render_demo_toggle()
     _render_user_card()
 
@@ -699,6 +791,7 @@ def main() -> None:
     st.session_state.setdefault("messages", [])
     st.session_state.setdefault("demo_mode", False)
     st.session_state.setdefault("admin_ok", False)
+    st.session_state.setdefault("admin_token", None)
 
     render_sidebar()
     if st.session_state.view == "admin":

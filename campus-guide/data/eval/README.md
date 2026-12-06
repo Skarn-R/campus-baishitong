@@ -22,4 +22,4 @@
 
 - 四类题的比例与题量见需求文档 4.5。
 - `question_type` 与 `allow_refuse` 的取值一旦冻结，评测脚本与看板都依赖它们。
-- TODO(待确认): 是否需要增加 `difficulty`、`matter_id` 等列，见 TODO.md 第 10 项。
+- 已确认（2026-12-06）：增加 `difficulty` 与 `matter_id` 两列。

@@ -6,7 +6,7 @@ import hashlib
 import re
 from datetime import date
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from kb.parse import ParsedPage
 
@@ -20,6 +20,8 @@ class DocMeta(TypedDict):
     effective_date: str | None
     audience: list[str]
     source_url: str | None
+    status: NotRequired[str]
+    superseded_by: NotRequired[str | None]
 
 
 class Section(TypedDict):
@@ -182,8 +184,8 @@ def chunk_document(
                             "text": text,
                             "dept": meta["dept"],
                             "effective_date": meta["effective_date"],
-                            "status": "有效",
-                            "superseded_by": None,
+                            "status": meta.get("status", "有效"),
+                            "superseded_by": meta.get("superseded_by"),
                             "audience": meta["audience"],
                             "source_url": meta["source_url"],
                             "updated_at": date.today().isoformat(),
