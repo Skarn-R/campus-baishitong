@@ -1,12 +1,16 @@
 # -*- coding: utf-8 -*-
-"""大模型客户端适配器。
-
-只负责协议与配置；具体供应商调用在实现阶段补全。
-"""
+"""大模型客户端适配器。"""
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Literal, TypedDict
+
+import httpx
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 Role = Literal["system", "user", "assistant", "tool"]
 
@@ -23,54 +27,60 @@ class LLMClient(ABC):
 
     @abstractmethod
     def chat(self, messages: list[ChatMessage], temperature: float) -> str:
-        """发送对话并返回模型文本。
-
-        Args:
-            messages: 完整对话消息列表。
-            temperature: 采样温度。
-
-        Returns:
-            模型返回的文本内容。
-
-        Raises:
-            RuntimeError: 网络错误、限流或鉴权失败。
-        """
-        # TODO: 待实现
+        """发送对话并返回模型文本。"""
         raise NotImplementedError
 
 
 class DeepSeekClient(LLMClient):
     """DeepSeek OpenAI 兼容接口实现。"""
 
-    def __init__(self, api_key: str, base_url: str, model: str) -> None:
-        """保存 DeepSeek 配置。
-
-        Args:
-            api_key: API Key。
-            base_url: 接口基地址。
-            model: 模型名。
-
-        Returns:
-            无。
-
-        Raises:
-            NotImplementedError: 骨架阶段尚未实现。
-        """
-        # TODO: 待实现
-        raise NotImplementedError
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str,
+        model: str,
+        timeout: float = 60.0,
+    ) -> None:
+        """保存 DeepSeek 配置。"""
+        if not api_key:
+            raise ValueError("api_key 不能为空")
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.timeout = timeout
 
     def chat(self, messages: list[ChatMessage], temperature: float) -> str:
-        """发送对话并返回模型文本。
+        """发送对话并返回模型文本。"""
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "stream": False,
+        }
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                response = client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+                response.raise_for_status()
+                data = response.json()
+            return data["choices"][0]["message"]["content"]
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"DeepSeek 调用失败：{exc}") from exc
 
-        Args:
-            messages: 完整对话消息列表。
-            temperature: 采样温度。
 
-        Returns:
-            模型返回的文本内容。
-
-        Raises:
-            NotImplementedError: 骨架阶段尚未实现。
-        """
-        # TODO: 待实现
-        raise NotImplementedError
+def load_llm_from_env() -> LLMClient | None:
+    """按 .env 配置创建 DeepSeek 客户端；没有 Key 时返回 None。"""
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not api_key:
+        return None
+    return DeepSeekClient(
+        api_key=api_key,
+        base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+        model=os.environ.get("LLM_MODEL", "deepseek-chat"),
+    )

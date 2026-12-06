@@ -1,6 +1,7 @@
 # 校园百事通 · 接口契约
 
-骨架阶段：除 `GET /api/health` 外，所有业务接口返回 `501 Not Implemented`。
+最小闭环：`/api/search`、`/api/ask`、`/api/docs`、`/api/stats` 已实现；
+`/api/tools/{name}`、`/api/feedback`、`/api/upload`、`/api/ingest`、`/api/admin/login` 仍返回 `501`。
 请求与响应字段在此冻结；实现阶段不得擅自增删字段。
 
 ## 通用约定
@@ -37,7 +38,8 @@
 | `chunks[].score` | float | 相关性分数 |
 | `chunks[].source_url` | string \| null | 原文链接 |
 
-错误：`501`。
+错误：`400`（query 为空）；正常返回 `200`，知识库为空时 `chunks` 为空数组。
+当前向量为本地字符哈希，重排为词面重合打分。
 
 ## 2. `POST /api/ask` · 编排层
 
@@ -65,7 +67,8 @@
 | `followups[]` | array | 追问建议 |
 | `latency_ms` | int | 服务端耗时 |
 
-错误：`501`。
+错误：`400`（query 为空）；正常返回 `200`。未配置 DeepSeek Key 时自动走抽取式回答；
+检索最高分低于 `REFUSE_SCORE`（默认 0.15）时返回拒答，`citations` 为空。
 
 ## 3. `GET /api/tools/{name}` · 工具层
 
@@ -87,7 +90,7 @@
 ## 5. `GET /api/stats` · 横切·评测运维
 
 响应：`{docs, chunks, built_at, llm, model, avg_latency_ms}`。
-错误：`501`。
+错误：正常返回 `200`。
 
 ## 6. `POST /api/upload` · 知识层（管理）
 
@@ -110,7 +113,7 @@
 | `built_at` | string \| null | 最近构建时间 |
 | `errors[]` | array | 解析失败文件与原因 |
 
-错误：`501`。
+错误：正常返回 `200`；知识库为空时 `docs` 为空数组。
 
 ## 9. `POST /api/admin/login` · 横切·安全
 

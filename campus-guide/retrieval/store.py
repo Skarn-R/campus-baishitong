@@ -1,12 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Chroma 客户端工厂。
-
-只负责持久化路径与遥测开关，不包含任何集合或业务数据。
-"""
+"""Chroma 客户端与集合工厂。"""
 from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 import chromadb
 from chromadb.config import Settings
@@ -21,18 +19,7 @@ DEFAULT_VECTOR_STORE_DIR = Path("data/chroma")
 def create_chroma_client(
     vector_store_dir: str | Path | None = None,
 ) -> chromadb.ClientAPI:
-    """创建 Chroma 持久化客户端。
-
-    Args:
-        vector_store_dir: 持久化目录；为空时读取 campus-guide/.env 与环境变量
-            VECTOR_STORE_DIR，再为空则使用 data/chroma。
-
-    Returns:
-        关闭匿名遥测的 Chroma 客户端。
-
-    Raises:
-        RuntimeError: 目录无法创建或客户端初始化失败。
-    """
+    """创建 Chroma 持久化客户端。"""
     path = Path(
         vector_store_dir
         or os.environ.get("VECTOR_STORE_DIR")
@@ -46,3 +33,20 @@ def create_chroma_client(
         )
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"Chroma 初始化失败：{path}") from exc
+
+
+def get_or_create_collection(client: Any, name: str = "chunks") -> Any:
+    """获取集合，不存在时创建。"""
+    try:
+        return client.get_collection(name)
+    except Exception:  # noqa: BLE001
+        return client.create_collection(name)
+
+
+def reset_collection(client: Any, name: str = "chunks") -> Any:
+    """删除并重建集合，用于全量重建索引。"""
+    try:
+        client.delete_collection(name)
+    except Exception:  # noqa: BLE001
+        pass
+    return client.create_collection(name)

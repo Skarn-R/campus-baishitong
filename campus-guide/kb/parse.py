@@ -1,8 +1,5 @@
 # -*- coding: utf-8 -*-
-"""知识层：文档解析。
-
-输入原始文件，输出按页组织的纯文本。页码是引用卡片可追溯的前提。
-"""
+"""知识层：文档解析。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -13,76 +10,80 @@ class ParsedPage(TypedDict):
     """单页解析结果。"""
 
     page: int | None
-    """页码；无页码概念的文件（txt/md）为 None。"""
     text: str
-    """该页纯文本，保留原始换行。"""
 
 
 SUPPORTED_SUFFIXES: tuple[str, ...] = (".pdf", ".docx", ".txt", ".md")
-"""当前支持的扩展名，与需求文档 4.1 的数据形式一致。"""
 
 
 def parse_document(path: Path) -> list[ParsedPage]:
-    """解析单个文档为按页组织的文本。
-
-    Args:
-        path: 原始文件路径。
-
-    Returns:
-        按页组织的文本列表，每项包含 page 与 text。
-
-    Raises:
-        FileNotFoundError: 文件不存在。
-        ValueError: 扩展名不在 SUPPORTED_SUFFIXES 中。
-        RuntimeError: 文件无法解析或没有文字层。
-    """
-    # TODO: 待实现
-    raise NotImplementedError
-
-
-def parse_pdf(path: Path) -> list[ParsedPage]:
-    """解析 PDF，逐页抽取文字层并保留页码。
-
-    Args:
-        path: PDF 文件路径。
-
-    Returns:
-        按页组织的文本列表。
-
-    Raises:
-        RuntimeError: PDF 没有文字层或解析失败。
-    """
-    # TODO: 待实现
-    raise NotImplementedError
-
-
-def parse_docx(path: Path) -> list[ParsedPage]:
-    """解析 Word 文档，段落与表格分开输出。
-
-    Args:
-        path: .docx 文件路径。
-
-    Returns:
-        文本列表；docx 无固定页码，page 为 None。
-
-    Raises:
-        RuntimeError: 文档损坏或无法读取。
-    """
-    # TODO: 待实现
-    raise NotImplementedError
+    """按扩展名解析文档为按页文本。"""
+    if not path.exists():
+        raise FileNotFoundError(f"文件不存在：{path}")
+    suffix = path.suffix.lower()
+    if suffix in (".txt", ".md"):
+        return parse_text(path)
+    if suffix == ".docx":
+        return parse_docx(path)
+    if suffix == ".pdf":
+        return parse_pdf(path)
+    raise ValueError(f"不支持的扩展名：{suffix}")
 
 
 def parse_text(path: Path) -> list[ParsedPage]:
-    """解析纯文本或 Markdown。
+    """解析纯文本或 Markdown。"""
+    for encoding in ("utf-8-sig", "utf-8", "gbk", "gb18030"):
+        try:
+            text = path.read_text(encoding=encoding)
+            return [{"page": None, "text": text}]
+        except UnicodeDecodeError:
+            continue
+    raise RuntimeError(f"无法识别文本编码：{path.name}")
 
-    Args:
-        path: .txt 或 .md 文件路径。
 
-    Returns:
-        单元素列表，page 为 None。
+def parse_docx(path: Path) -> list[ParsedPage]:
+    """解析 Word，段落与表格合并为单页文本。"""
+    try:
+        from docx import Document
+    except ImportError as exc:
+        raise RuntimeError("解析 docx 需要 python-docx，请先 pip install python-docx") from exc
+    try:
+        document = Document(path)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"docx 解析失败：{path.name}") from exc
+    parts: list[str] = []
+    for paragraph in document.paragraphs:
+        text = paragraph.text.strip()
+        if text:
+            parts.append(text)
+    for index, table in enumerate(document.tables, 1):
+        rows: list[str] = []
+        for row in table.rows:
+            cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
+            if any(cells):
+                rows.append(" | ".join(cells))
+        if rows:
+            parts.append(f"表格{index}：\n" + "\n".join(rows))
+    text = "\n\n".join(parts)
+    if len(text.strip()) < 20:
+        raise RuntimeError(f"docx 没有可提取文字：{path.name}")
+    return [{"page": None, "text": text}]
 
-    Raises:
-        RuntimeError: 文件编码无法识别。
-    """
-    # TODO: 待实现
-    raise NotImplementedError
+
+def parse_pdf(path: Path) -> list[ParsedPage]:
+    """解析 PDF，逐页保留页码。"""
+    try:
+        import fitz  # PyMuPDF
+    except ImportError as exc:
+        raise RuntimeError("解析 PDF 需要 PyMuPDF，请先 pip install pymupdf") from exc
+    try:
+        with fitz.open(path) as document:
+            pages = [
+                {"page": index, "text": page.get_text("text")}
+                for index, page in enumerate(document, 1)
+            ]
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"PDF 解析失败：{path.name}") from exc
+    if not any(page["text"].strip() for page in pages):
+        raise RuntimeError(f"PDF 没有文字层，可能需要 OCR：{path.name}")
+    return pages

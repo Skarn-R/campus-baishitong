@@ -108,7 +108,7 @@ python -m eval.run_eval --help
 - 建库命令可直接执行（先放入 `data/raw/` 文件）；
 - 评测命令仍只显示帮助，执行时提示尚未实现。
 
-已验证（2026-12-05）：`compileall` 通过；13 个测试通过；`uvicorn` 启动后 `/api/health` 返回 200，`/api/search`、`/api/stats` 返回 501；Chroma 持久化读写查询通过；Streamlit `/_stcore/health` 返回 `ok`；主界面 3 页 + 管理后台 4 模块共 13 组 AppTest 无运行时异常。
+已验证（2026-12-06）：`compileall` 通过；19 个 pytest 通过；示例文档 3 篇 / 16 块建库成功（Chroma + BM25）；`/api/ask` 对有效问题返回 `high` 与 5 条出处，对“学校游泳馆几点开门”返回 `low` 与 0 条出处；`/api/docs`、`/api/stats` 返回真实数据；前后端启动后健康检查分别为 200 / ok。
 
 ## Docker
 

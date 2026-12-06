@@ -35,32 +35,33 @@
 
 ### 知识层
 
-- [ ] `kb/parse.py`：PDF/Word/txt 解析，保留页码与表格
-- [ ] `kb/clean.py`：页眉页脚、水印、全半角、断行处理
-- [ ] `kb/chunk.py`：标题层级切块、13 字段元数据、稳定 ID
-- [ ] `kb/build_all.py`：解析 → 清洗 → 切块 → 建索引
-- [ ] 向量库与 BM25 索引落盘
+- [X] `kb/parse.py`：PDF/Word/txt 解析，保留页码与表格
+- [X] `kb/clean.py`：页码行、装饰行、空白清洗
+- [X] `kb/chunk.py`：标题层级切块、13 字段元数据、稳定 ID
+- [X] `kb/build_all.py`：解析 → 清洗 → 切块 → 建索引
+- [X] Chroma 向量索引 + BM25 索引（本地哈希向量）
 
 ### 检索层
 
 - [X] Chroma 安装与持久化读写验证（`chromadb 1.5.9`，`data/chroma`）
 - [X] `retrieval/store.py`：Chroma 客户端工厂（关闭匿名遥测）
-- [ ] `retrieval/embed.py`：云 API 与本地 bge-m3
-- [ ] `retrieval/hybrid.py`：双路召回、RRF 融合
-- [ ] `retrieval/rerank.py`：云 API 与本地 bge-reranker
-- [ ] `retrieval/cite.py`：逐句引用校验
-- [ ] `retrieval/service.py`：检索门面
+- [X] `retrieval/embed.py`：本地哈希向量（云 / 本地 bge 作为后续替换）
+- [X] `retrieval/hybrid.py`：BM25 + 向量双路召回、RRF 融合
+- [X] `retrieval/rerank.py`：本地词面重排（bge-reranker 作为后续替换）
+- [X] `retrieval/cite.py`：逐句引用校验
+- [X] `retrieval/service.py`：检索门面
 
 ### 编排层
 
-- [ ] `agent/llm.py`：DeepSeek 客户端
-- [ ] `agent/router.py`：四类意图路由
-- [ ] `agent/generate.py`：严格材料约束的生成
+- [X] `agent/llm.py`：DeepSeek 客户端 + 无 Key 兜底
+- [X] `agent/router.py`：规则意图路由
+- [X] `agent/generate.py`：材料约束生成 + 抽取式回答
 - [ ] `agent/session.py`：会话存储实现
 - [ ] `agent/sop/engine.py`：槽位状态机
 - [ ] `agent/sop/matters/*.yaml`：差旅报销、校园卡补办、缓考
 - [ ] `agent/tools/`：天气、校历、电话、空教室
-- [ ] `agent/api.py`：把 501 替换为真实业务
+- [X] `agent/api.py`：/api/search、/api/ask、/api/docs、/api/stats
+- [ ] `agent/api.py`：/api/tools、/api/feedback、/api/upload、/api/ingest、/api/admin/login
 
 ### 入口层
 
@@ -74,7 +75,8 @@
 - [X] 评测看板并入管理后台
 - [X] 左侧导航下方「最近通知」
 - [X] 演示模式开关与 `web/demo_data.py`
-- [ ] 接真实 `/api/ask`、`/api/docs`、`/api/stats`、`/api/upload`
+- [X] 接真实 `/api/ask`、`/api/docs`、`/api/stats`
+- [ ] 接真实 `/api/upload`、`/api/ingest`、`/api/admin/login`
 - [ ] 手机端自适应实测
 
 ### 评测
@@ -93,8 +95,10 @@
 
 ## 已知风险
 
-- 已完成验证：Python 3.11.9 虚拟环境、`chromadb 1.5.9` 持久化读写、`streamlit 1.68.0` 启动、`compileall`、13 个 pytest、`uvicorn` 启动（`/api/health` 200，业务接口 501）。
+- 已完成验证：19 个 pytest 通过；示例文档 3 篇 / 16 块建库成功；有效问题高置信带出处，“游泳馆”正确拒答；前后端启动正常。
 - 系统默认 Python 3.14 可能缺少部分依赖轮子；本项目统一使用 `py -3.11` 创建的 `.venv`。
-- `PyMuPDF`、`rank-bm25`、`jieba`、`python-docx` 尚未安装到 `.venv`；首次使用前执行 `pip install -r requirements.txt`。
-- 骨架阶段所有业务接口返回 501，前端页面不能完成真实问答。
-- 原始资料是否入库尚未确认，`.gitignore` 默认不提交 `data/raw/` 内容。
+- 解析与检索依赖（PyMuPDF、rank-bm25、python-docx、jieba）已安装。
+- 向量一路是本地字符哈希，重排是词面重合，二者不是语义模型；后续可替换为 bge 或云 API。
+- `DEEPSEEK_API_KEY` 尚未填写，当前走抽取式回答；填入 `campus-guide/.env` 后自动切换。
+- 示例文档已复制到 `data/raw/`（被 `.gitignore` 忽略，未提交）；正式校园资料仍需收集。
+- 办事向导、工具调用、上传/入库/管理认证、评测仍待实现。

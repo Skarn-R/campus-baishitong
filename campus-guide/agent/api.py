@@ -6,15 +6,31 @@
 """
 from __future__ import annotations
 
+import json
+import os
+import threading
+import time
+import uuid
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
+from agent.generate import AnswerGenerator
+from agent.llm import load_llm_from_env
+from agent.router import IntentRouter
+from retrieval.embed import LocalHashEmbedder
+from retrieval.hybrid import HybridRetriever
+from retrieval.rerank import LocalOverlapReranker
+from retrieval.service import RetrievalService
+from retrieval.store import create_chroma_client, get_or_create_collection
+from retrieval.text import split_sentences
+
 app = FastAPI(
     title="校园百事通 API",
-    version="0.1.0",
-    description="基于 RAG 的校园智能向导 Agent（骨架）",
+    version="0.2.0",
+    description="基于 RAG 的校园智能向导 Agent（最小闭环）",
 )
 
 NOT_IMPLEMENTED = {501: {"description": "骨架阶段尚未实现"}}
@@ -256,6 +272,75 @@ def _not_implemented(feature: str) -> HTTPException:
     return HTTPException(status_code=501, detail=f"{feature}尚未实现")
 
 
+ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = ROOT / "data"
+_LOCK = threading.Lock()
+_STATE: dict[str, Any] = {}
+_LATENCIES: list[int] = []
+
+
+def _load_chunks() -> list[dict[str, Any]]:
+    path = DATA_DIR / "chunks.jsonl"
+    if not path.exists():
+        return []
+    chunks: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if line:
+                chunks.append(json.loads(line))
+    return chunks
+
+
+def _load_docs() -> dict[str, Any]:
+    path = DATA_DIR / "docs.json"
+    if not path.exists():
+        return {"docs": [], "chunks": 0, "built_at": None, "errors": []}
+    with path.open("r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _build_state() -> dict[str, Any]:
+    chunks = _load_chunks()
+    collection = None
+    if chunks:
+        try:
+            client = create_chroma_client(os.environ.get("VECTOR_STORE_DIR", str(DATA_DIR / "chroma")))
+            collection = get_or_create_collection(client, "chunks")
+        except Exception:  # noqa: BLE001
+            collection = None
+    retriever = HybridRetriever(
+        chunks=chunks,
+        embedder=LocalHashEmbedder(),
+        collection=collection,
+        reranker=LocalOverlapReranker(),
+        recall_n=20,
+    )
+    llm = load_llm_from_env()
+    return {
+        "chunks": chunks,
+        "service": RetrievalService(retriever),
+        "router": IntentRouter(llm),
+        "generator": AnswerGenerator(llm, ROOT / "prompts" / "system.txt"),
+        "llm": llm,
+    }
+
+
+def get_state() -> dict[str, Any]:
+    with _LOCK:
+        if not _STATE:
+            _STATE.update(_build_state())
+        return _STATE
+
+
+def _confidence_reason(level: str) -> str:
+    return {
+        "high": "材料直接支撑",
+        "medium": "材料部分支撑，需要推断",
+        "low": "材料支撑不足",
+    }.get(level, "材料部分支撑")
+
+
 # ---------------------------------------------------------------------------
 # 运维接口
 # ---------------------------------------------------------------------------
@@ -283,21 +368,27 @@ def health() -> HealthResponse:
     "/api/search",
     response_model=SearchResponse,
     summary="混合检索",
-    responses=NOT_IMPLEMENTED,
 )
 def search(req: SearchRequest) -> SearchResponse:
-    """执行向量与 BM25 双路召回、RRF 融合与重排。
-
-    Args:
-        req: 查询文本、返回条数与过滤条件。
-
-    Returns:
-        候选知识块列表，每块带页码与章节等溯源字段。
-
-    Raises:
-        HTTPException: 501，尚未实现。
-    """
-    raise _not_implemented("混合检索")
+    """执行向量与 BM25 双路召回、RRF 融合与重排。"""
+    if not req.query.strip():
+        raise HTTPException(status_code=400, detail="query 不能为空")
+    top_k = req.top_k or 5
+    filters = req.filters.model_dump() if req.filters else None
+    hits = get_state()["service"].search(req.query, top_k=top_k, filters=filters)
+    chunks = [
+        SearchChunk(
+            chunk_id=hit["chunk_id"],
+            text=hit["text"],
+            doc_title=hit["doc_title"],
+            section_path=hit["section_path"],
+            page=hit["page"],
+            score=hit["score"],
+            source_url=hit["source_url"],
+        )
+        for hit in hits
+    ]
+    return SearchResponse(chunks=chunks)
 
 
 # ---------------------------------------------------------------------------
@@ -307,21 +398,68 @@ def search(req: SearchRequest) -> SearchResponse:
     "/api/ask",
     response_model=AskResponse,
     summary="问答主入口",
-    responses=NOT_IMPLEMENTED,
 )
 def ask(req: AskRequest) -> AskResponse:
-    """完成路由、检索、生成、引用校验与卡片组装。
+    """完成路由、检索、生成、引用校验与卡片组装。"""
+    query = req.query.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="query 不能为空")
 
-    Args:
-        req: 问题、会话标识、提问者身份与流式开关。
+    started = time.time()
+    state = get_state()
+    route = state["router"].route(query)
+    route_name = route["route"]
 
-    Returns:
-        结构化回答，包含出处、清单、置信度与追问建议。
+    if route_name == "invalid":
+        answer = "这个我不能帮你处理，请换一个校园事务相关的问题。"
+        confidence = Confidence(level="low", reason="问题不在允许范围内")
+        citations: list[Citation] = []
+    elif route_name == "chitchat":
+        answer = "你好，我是校园百事通，可以问我报销、校园卡、缓考等校园事务。"
+        confidence = Confidence(level="medium", reason="问候或闲聊")
+        citations = []
+    else:
+        hits = state["service"].search(query, top_k=5)
+        refuse_threshold = float(os.environ.get("REFUSE_SCORE", "0.15"))
+        if not hits or hits[0]["score"] < refuse_threshold:
+            answer = "这个我暂时没查到相关规定。建议直接咨询相关部门，或换一个说法再问一次。"
+            confidence = Confidence(level="low", reason="知识库中没有足够依据")
+            citations = []
+        else:
+            generation = state["generator"].generate(query, hits)
+            answer = generation["answer"]
+            level = generation["confidence"]
+            citation_texts = {index: hit["text"] for index, hit in enumerate(hits, 1)}
+            problems = state["service"].verify(answer, citation_texts)
+            if len(problems) > max(1, len(split_sentences(answer)) // 2):
+                level = "low"
+            confidence = Confidence(level=level, reason=_confidence_reason(level))
+            citations = [
+                Citation(
+                    idx=index,
+                    chunk_id=hit["chunk_id"],
+                    doc_title=hit["doc_title"],
+                    section_path=hit["section_path"],
+                    page=hit["page"],
+                    snippet=hit["text"][:300],
+                    source_url=hit["source_url"],
+                )
+                for index, hit in enumerate(hits, 1)
+            ]
 
-    Raises:
-        HTTPException: 501，尚未实现。
-    """
-    raise _not_implemented("问答主流程")
+    latency = int((time.time() - started) * 1000)
+    _LATENCIES.append(latency)
+    del _LATENCIES[:-200]
+    return AskResponse(
+        msg_id=f"m_{uuid.uuid4().hex[:12]}",
+        route=route_name,  # type: ignore[arg-type]
+        answer=answer,
+        citations=citations,
+        checklist=[],
+        confidence=confidence,
+        followups=[],
+        latency_ms=latency,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -391,18 +529,21 @@ def feedback(req: FeedbackRequest) -> FeedbackResponse:
     "/api/stats",
     response_model=StatsResponse,
     summary="运行状态",
-    responses=NOT_IMPLEMENTED,
 )
 def stats() -> StatsResponse:
-    """返回知识库与运行状态。
-
-    Returns:
-        文档数、块数、构建时间、模型状态与平均延迟。
-
-    Raises:
-        HTTPException: 501，尚未实现。
-    """
-    raise _not_implemented("运行状态")
+    """返回知识库与运行状态。"""
+    state = get_state()
+    meta = _load_docs()
+    recent = _LATENCIES[-50:]
+    llm = state["llm"]
+    return StatsResponse(
+        docs=len(meta.get("docs", [])),
+        chunks=len(state["chunks"]),
+        built_at=meta.get("built_at"),
+        llm=llm is not None,
+        model=os.environ.get("LLM_MODEL", "deepseek-chat") if llm is not None else None,
+        avg_latency_ms=int(sum(recent) / len(recent)) if recent else None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -462,18 +603,29 @@ def ingest(req: IngestRequest) -> IngestResponse:
     "/api/docs",
     response_model=DocsResponse,
     summary="文档列表",
-    responses=NOT_IMPLEMENTED,
 )
 def docs() -> DocsResponse:
-    """返回知识库文档清单。
-
-    Returns:
-        文档列表、块数、构建时间与解析错误。
-
-    Raises:
-        HTTPException: 501，尚未实现。
-    """
-    raise _not_implemented("文档列表")
+    """返回知识库文档清单。"""
+    meta = _load_docs()
+    doc_infos = [
+        DocInfo(
+            doc_id=doc.get("doc_id", ""),
+            title=doc.get("title", ""),
+            file=doc.get("file", ""),
+            dept=doc.get("dept"),
+            pages=doc.get("pages"),
+            chunks=int(doc.get("chunks", 0)),
+            effective_date=doc.get("effective_date"),
+            status=doc.get("status", "有效"),
+        )
+        for doc in meta.get("docs", [])
+    ]
+    return DocsResponse(
+        docs=doc_infos,
+        chunks=int(meta.get("chunks", 0)),
+        built_at=meta.get("built_at"),
+        errors=meta.get("errors", []),
+    )
 
 
 # ---------------------------------------------------------------------------

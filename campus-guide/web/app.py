@@ -253,10 +253,11 @@ def render_answer(message: dict[str, Any], msg_idx: int) -> None:
         cols = st.columns(min(3, len(citations)))
         for j, citation in enumerate(citations):
             idx = citation.get("idx", j + 1)
-            page = citation.get("page", "—")
+            page = citation.get("page")
+            location = f"第 {page} 页" if page else "原文"
             title = citation.get("doc_title", "原文")
             with cols[j % len(cols)]:
-                with st.popover(f"{idx} · {title[:14]} · 第 {page} 页"):
+                with st.popover(f"{idx} · {title[:14]} · {location}"):
                     section = citation.get("section") or citation.get("section_path") or ""
                     if section:
                         st.markdown(f"**{section}**")
