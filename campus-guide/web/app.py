@@ -160,6 +160,7 @@ def api_request(method: str, path: str, admin: bool = False, **kwargs: Any) -> t
 def offline_answer(reason: str) -> dict[str, Any]:
     """构造空态或接口未实现时的占位回答。"""
     return {
+        "msg_id": None,
         "route": "qa",
         "matter": None,
         "confidence": {"level": "low", "reason": reason},
@@ -178,6 +179,7 @@ def _message_from_response(data: dict[str, Any]) -> dict[str, Any]:
     """把 /api/ask 的响应转换成前端回答卡片使用的结构。"""
     return {
         "route": data.get("route", "qa"),
+        "msg_id": data.get("msg_id"),
         "matter": data.get("matter"),
         "confidence": data.get("confidence", {"level": "medium", "reason": "后端未返回置信度"}),
         "answer": data.get("answer", ""),
@@ -191,12 +193,8 @@ def _message_from_response(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def stream_ask(query: str, collector: dict[str, Any], status_box: Any) -> Iterator[str]:
-    """调用流式 /api/ask，逐段产出回答文本。
-
-    meta、citations、final、error 事件的内容写入 collector，供调用方在流结束后读取。
-    """
-    status_box.caption("正在检索资料……")
+def stream_ask(query: str, collector: dict[str, Any]) -> Iterator[str]:
+    """调用流式 /api/ask；状态、出处和正文都通过同一个占位符输出。"""
     timeout = httpx.Timeout(90.0, connect=5.0)
     try:
         with httpx.Client(base_url=API_BASE_URL, timeout=timeout) as client:
@@ -208,6 +206,7 @@ def stream_ask(query: str, collector: dict[str, Any], status_box: Any) -> Iterat
                     except ValueError:
                         detail = response.text
                     collector["error"] = f"后端返回 {response.status_code}：{detail}"
+                    yield collector["error"]
                     return
                 event = ""
                 for line in response.iter_lines():
@@ -220,34 +219,40 @@ def stream_ask(query: str, collector: dict[str, Any], status_box: Any) -> Iterat
                     if event == "citations":
                         collector["citations"] = payload
                         titles = "、".join(dict.fromkeys(f"《{c['doc_title']}》" for c in payload))
-                        status_box.caption(f"已找到 {len(payload)} 处出处：{titles}，正在生成回答……")
+                        yield f"已找到 {len(payload)} 处出处：{titles}\n\n"
                     elif event == "delta":
                         yield payload.get("text", "")
                     elif event == "final":
                         collector["final"] = payload
                     elif event == "error":
                         collector["error"] = payload.get("detail", "生成失败")
+                        yield f"\n\n{collector['error']}"
     except (httpx.HTTPError, ValueError) as exc:
         collector["error"] = f"无法连接后端 {API_BASE_URL}：{exc}"
+        yield collector["error"]
 
 
 def run_pending_question(query: str) -> None:
     """流式渲染一条待回答的问题，结束后把完整回答卡片存入会话。"""
     collector: dict[str, Any] = {}
     with st.chat_message("assistant"):
-        status_box = st.empty()
-        st.write_stream(stream_ask(query, collector, status_box))
-    final = collector.get("final")
-    if final:
-        message = _message_from_response(final)
-    else:
-        message = offline_answer(collector.get("error", "后端没有返回回答"))
+        # Plain text keeps Markdown/HTML from restructuring unfinished tokens in the DOM.
+        output = st.empty()
+        accumulated = ""
+        for piece in stream_ask(query, collector):
+            accumulated += piece
+            output.text(accumulated)
+        final = collector.get("final")
+        if not final:
+            message = offline_answer(collector.get("error", "后端没有返回回答"))
+        else:
+            message = _message_from_response(final)
+        render_answer(message, len(st.session_state.messages), include_answer=False)
     st.session_state.messages.append({"role": "assistant", "content": message})
-    st.rerun()
 
 
 def submit_question(query: str) -> None:
-    """记录用户问题；真实模式交给对话页流式作答，演示模式直接给出示例回答。"""
+    """记录用户问题；真实模式流式作答，演示模式显示示例回答。"""
     query = query.strip()
     if not query:
         return
@@ -274,8 +279,8 @@ def render_topbar(page: str) -> None:
     )
 
 
-def render_answer(message: dict[str, Any], msg_idx: int) -> None:
-    """渲染一张助手回答卡片：结论、步骤、清单、出处、追问。"""
+def render_answer(message: dict[str, Any], msg_idx: int, include_answer: bool = True) -> None:
+    """渲染一张助手回答卡片：结论、步骤、清单、出处、追问与反馈。"""
     conf = message.get("confidence") or {}
     level = conf.get("level", "medium")
     level_label = {"high": "依据充分", "medium": "依据部分", "low": "没有把握"}.get(level, "依据部分")
@@ -292,7 +297,8 @@ def render_answer(message: dict[str, Any], msg_idx: int) -> None:
         unsafe_allow_html=True,
     )
 
-    st.markdown(message.get("answer", ""))
+    if include_answer:
+        st.markdown(message.get("answer", ""))
 
     steps = message.get("steps") or []
     if steps:
@@ -351,6 +357,27 @@ def render_answer(message: dict[str, Any], msg_idx: int) -> None:
                     submit_question(question)
                     st.rerun()
 
+    msg_id = message.get("msg_id")
+    if msg_id and message.get("mode") != "demo":
+        st.caption("这条回答对你有帮助吗？")
+        vote_cols = st.columns([1, 1, 5])
+        feedback_key = f"feedback_{msg_id}"
+        if vote_cols[0].button("👍 有帮助", key=f"up_{msg_id}"):
+            status, result = api_request("POST", "/api/feedback", json={"msg_id": msg_id, "rating": "up"})
+            st.session_state[feedback_key] = "已收到反馈" if status == 200 else f"提交失败：{result}"
+        if vote_cols[1].button("👎 没帮助", key=f"down_{msg_id}"):
+            st.session_state[f"feedback_comment_for_{msg_id}"] = True
+        if st.session_state.get(f"feedback_comment_for_{msg_id}"):
+            comment = st.text_input("可选：告诉我们哪里需要改进", key=f"comment_{msg_id}", max_chars=1000)
+            if st.button("提交反馈", key=f"send_feedback_{msg_id}"):
+                status, result = api_request(
+                    "POST", "/api/feedback", json={"msg_id": msg_id, "rating": "down", "comment": comment}
+                )
+                st.session_state[feedback_key] = "已收到反馈" if status == 200 else f"提交失败：{result}"
+                st.session_state[f"feedback_comment_for_{msg_id}"] = False
+        if st.session_state.get(feedback_key):
+            st.caption(st.session_state[feedback_key])
+
 
 def render_chat() -> None:
     """渲染对话页。"""
@@ -399,79 +426,99 @@ def render_chat() -> None:
         st.rerun()
 
 
+def _submit_sop_step(value: str) -> None:
+    """向后端提交当前槽位答案并保存状态。"""
+    state = st.session_state.get("guide_state")
+    if not state:
+        return
+    status, data = api_request(
+        "POST",
+        f"/api/sop/{state['session_id']}/step",
+        json={"session_id": state["session_id"], "value": value},
+    )
+    if status == 200 and isinstance(data, dict):
+        st.session_state.guide_state = data
+    else:
+        detail = data.get("detail") if isinstance(data, dict) else data
+        st.session_state.guide_error = str(detail)
+
+
 def render_guide() -> None:
-    """渲染办事向导页：四步进度、材料清单、时间线与导出。"""
+    """渲染真实办事向导：逐项追问、回退、取消和完成清单。"""
     render_topbar("办事向导")
-    if not st.session_state.get("demo_mode"):
-        st.markdown(
-            """<div class="cg-hero"><h2>办事向导</h2>
-            <p>把“告诉你怎么做”变成“陪你办完”。事项配置尚未接入后端，
-            打开左侧演示模式可查看完整向导。</p></div>""",
-            unsafe_allow_html=True,
-        )
-        st.info("实现阶段从 agent/sop/matters/*.yaml 读取事项；当前骨架为空。")
+    st.markdown(
+        """<div class="cg-hero"><h2>办事向导</h2>
+        <p>选择事项后，我会逐项询问必要信息，再整理材料清单和办理步骤。</p></div>""",
+        unsafe_allow_html=True,
+    )
+    status, data = api_request("GET", "/api/matters")
+    if status != 200 or not isinstance(data, dict):
+        st.error(f"暂时无法读取事项列表：{status} {data}")
+        return
+    matters = data.get("matters", [])
+    if not matters:
+        st.info("当前还没有配置可用事项。")
         return
 
-    names = [matter["name"] for matter in DEMO_MATTERS]
-    choice = st.selectbox("选择事项", names, index=0)
-    matter = next(item for item in DEMO_MATTERS if item["name"] == choice)
+    state = st.session_state.get("guide_state")
+    if not state:
+        matter_names = {item["name"]: item for item in matters}
+        selected = st.selectbox("选择办理事项", list(matter_names))
+        st.caption(matter_names[selected]["draft_notice"])
+        if st.button("开始向导", type="primary"):
+            result, response = api_request(
+                "POST", "/api/sop/start", json={"matter_id": matter_names[selected]["id"]}
+            )
+            if result == 200 and isinstance(response, dict):
+                st.session_state.guide_state = response
+                st.rerun()
+            st.error(f"无法开始向导：{result} {response}")
+        return
 
-    steps_html = "".join(
-        f'<div class="cg-step {step.get("state", "")}"><b>{step["label"]}</b>{step["value"]}</div>'
-        for step in matter.get("progress", [])
-    )
-    st.markdown(f'<div class="cg-steps">{steps_html}</div>', unsafe_allow_html=True)
-
-    left, right = st.columns([1.15, 1])
-    with left:
-        with st.container(border=True):
-            st.markdown(f"#### {matter['name']} · 材料清单")
-            st.caption(f"{len(matter['materials'])} 项材料 · {matter['office']}")
-            for k, item in enumerate(matter["materials"]):
-                st.checkbox(
-                    item["item"],
-                    key=f"guide_{matter['id']}_{k}",
-                    help=item.get("where", ""),
-                )
-            st.caption(f"截止：{matter['deadline']} · 电话：{matter['phone']}")
-    with right:
-        with st.container(border=True):
-            st.markdown("#### 办理步骤")
-            for j, step in enumerate(matter["steps"], 1):
-                st.markdown(f"{j}. {step}")
-
-    with st.container(border=True):
-        st.markdown("#### 时间线")
-        timeline_html = "".join(
-            f'<div class="{item.get("state", "")}"><b>{item["date"]}</b>{item["label"]}</div>'
-            for item in matter.get("timeline", [])
-        )
-        st.markdown(f'<div class="cg-timeline">{timeline_html}</div>', unsafe_allow_html=True)
-
-    export_lines = [f"{matter['name']} · 材料清单", ""]
-    for i, item in enumerate(matter["materials"], 1):
-        export_lines.append(f"{i}. {item['item']}（{item.get('where', '')}）")
-    export_lines += [
-        "",
-        f"截止：{matter['deadline']}",
-        f"窗口：{matter['office']}",
-        f"电话：{matter['phone']}",
-    ]
-
-    c1, c2 = st.columns(2)
-    with c1:
-        st.download_button(
-            "导出清单",
-            data="\n".join(export_lines).encode("utf-8"),
-            file_name=f"{matter['name']}-材料清单.txt",
-            mime="text/plain",
-            width="stretch",
-        )
-    with c2:
-        if st.button("问一问", key=f"ask_guide_{matter['id']}", width="stretch"):
-            submit_question(f"{matter['name']}怎么办？")
-            st.session_state.page = "对话"
+    if state.get("status") == "active":
+        st.info(state["draft_notice"])
+        st.markdown(f"**{state['matter_name']}**")
+        st.write(state.get("ask") or "请继续提供信息。")
+        answer = st.text_input("你的回答", key=f"sop_answer_{state['session_id']}_{state.get('current_slot')}")
+        c1, c2, c3 = st.columns([2, 1, 1])
+        if c1.button("提交回答", type="primary", disabled=not answer.strip()):
+            _submit_sop_step(answer)
             st.rerun()
+        if c2.button("上一步", disabled=not state.get("slots")):
+            _submit_sop_step("上一步")
+            st.rerun()
+        if c3.button("取消向导"):
+            api_request("POST", f"/api/sop/{state['session_id']}/cancel")
+            st.session_state.guide_state = None
+            st.rerun()
+        error = st.session_state.pop("guide_error", None)
+        if error:
+            st.error(error)
+        if state.get("slots"):
+            with st.expander("已提供的信息"):
+                for key, value in state["slots"].items():
+                    st.write(f"- **{key}**：{value}")
+        return
+
+    st.success(f"{state['matter_name']}：信息已收集完成。")
+    st.warning(state["draft_notice"])
+    st.markdown("#### 办理步骤")
+    for index, step in enumerate(state.get("steps", []), 1):
+        st.markdown(f"{index}. {step}")
+    st.markdown("#### 材料清单")
+    for index, item in enumerate(state.get("checklist", [])):
+        c1, c2 = st.columns([0.45, 0.55])
+        c1.checkbox(item["item"], key=f"guide_{state['session_id']}_{index}")
+        c2.caption(item["where"])
+    st.caption(f"办理地点：{state.get('office') or '资料未提供'}｜时限：{state.get('deadline') or '资料未提供'}")
+    export = [state["matter_name"], state["draft_notice"], "", "办理步骤："]
+    export.extend(f"{i}. {step}" for i, step in enumerate(state.get("steps", []), 1))
+    export += ["", "材料清单："]
+    export.extend(f"- [ ] {item['item']}：{item['where']}" for item in state.get("checklist", []))
+    st.download_button("导出清单", "\n".join(export), file_name=f"{state['matter_id']}-清单.txt", mime="text/plain")
+    if st.button("开始另一个事项"):
+        st.session_state.guide_state = None
+        st.rerun()
 
 
 def render_admin_overview() -> None:

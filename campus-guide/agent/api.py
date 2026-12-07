@@ -22,9 +22,13 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadF
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from agent.feedback import save_feedback
 from agent.generate import AnswerGenerator, cited_indices
 from agent.llm import load_llm_from_env
 from agent.router import IntentRouter
+from agent.session import SessionState, session_store
+from agent.sop.engine import SOPEngine
+from agent.tools import call_tool
 from kb import manage
 from kb import notices as notices_store
 from kb.build_all import build_knowledge_base
@@ -173,9 +177,9 @@ class ToolResponse(BaseModel):
 class FeedbackRequest(BaseModel):
     """用户反馈请求。"""
 
-    msg_id: str
+    msg_id: str = Field(min_length=1, max_length=80)
     rating: Literal["up", "down"]
-    comment: str | None = None
+    comment: str | None = Field(default=None, max_length=1000)
 
 
 class FeedbackResponse(BaseModel):
@@ -369,6 +373,46 @@ class NoticeDeleteResponse(BaseModel):
     notice_id: str
 
 
+class MatterListResponse(BaseModel):
+    """办事事项列表。"""
+
+    matters: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SOPStartRequest(BaseModel):
+    """开始办事向导请求。"""
+
+    matter_id: str
+    session_id: str | None = None
+
+
+class SOPStepRequest(BaseModel):
+    """提交槽位回答请求。"""
+
+    session_id: str
+    value: str
+
+
+class SOPResponse(BaseModel):
+    """办事向导回合响应。"""
+
+    session_id: str
+    matter_id: str
+    matter_name: str
+    ask: str | None = None
+    current_slot: str | None = None
+    missing_slots: list[str] = Field(default_factory=list)
+    checklist: list[dict[str, Any]] = Field(default_factory=list)
+    steps: list[str] = Field(default_factory=list)
+    office: str = ""
+    deadline: str = ""
+    done: bool = False
+    status: str = "active"
+    slots: dict[str, str] = Field(default_factory=dict)
+    draft_notice: str
+    message: str = ""
+
+
 # ---------------------------------------------------------------------------
 # 依赖与辅助
 # ---------------------------------------------------------------------------
@@ -431,6 +475,8 @@ def _not_implemented(feature: str) -> HTTPException:
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data"
+MATTERS_DIR = Path(__file__).resolve().parent / "sop" / "matters"
+SOP_ENGINE = SOPEngine(MATTERS_DIR)
 _LOCK = threading.Lock()
 _STATE: dict[str, Any] = {}
 _LATENCIES: list[int] = []
@@ -769,6 +815,108 @@ def ask(req: AskRequest) -> Any:
     )
 
 
+def _sop_response(session_id: str, state: SessionState, turn: dict[str, Any], status: str = "active", message: str = "") -> SOPResponse:
+    return SOPResponse(
+        session_id=session_id,
+        matter_id=turn["matter_id"],
+        matter_name=turn["matter_name"],
+        ask=turn["ask"],
+        current_slot=turn["current_slot"],
+        missing_slots=turn["missing_slots"],
+        checklist=turn["checklist"],
+        steps=turn["steps"],
+        office=turn["office"],
+        deadline=turn["deadline"],
+        done=turn["done"],
+        status=status,
+        slots=dict(state["slots"]),
+        draft_notice=turn["draft_notice"],
+        message=message,
+    )
+
+
+@app.get("/api/matters", response_model=MatterListResponse, summary="办事事项列表")
+def list_matters() -> MatterListResponse:
+    """返回可启动的办事向导事项，不暴露槽位的用户回答。"""
+    matters = []
+    for matter in SOP_ENGINE.list_matters():
+        matters.append({
+            "id": matter["id"], "name": matter["name"], "aliases": matter["aliases"],
+            "draft_notice": matter["draft_notice"], "source_title": matter["source_title"],
+        })
+    return MatterListResponse(matters=matters)
+
+
+@app.post("/api/sop/start", response_model=SOPResponse, summary="开始办事向导")
+def sop_start(req: SOPStartRequest) -> SOPResponse:
+    """创建会话并返回第一个槽位问题。"""
+    session_id = req.session_id or f"s_{uuid.uuid4().hex[:12]}"
+    try:
+        matter = SOP_ENGINE.get(req.matter_id)
+        turn = SOP_ENGINE.start(req.matter_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="事项不存在") from exc
+    state: SessionState = {
+        "session_id": session_id, "route": "procedure", "matter_id": matter["id"],
+        "slots": {}, "history": [], "current_slot": turn["current_slot"], "status": "active",
+    }
+    session_store.save(session_id, state)
+    return _sop_response(session_id, state, turn)
+
+
+@app.post("/api/sop/{session_id}/step", response_model=SOPResponse, summary="提交向导槽位")
+def sop_step(session_id: str, req: SOPStepRequest) -> SOPResponse:
+    """提交当前问题的回答；支持“上一步”。"""
+    if req.session_id != session_id:
+        raise HTTPException(status_code=400, detail="路径和请求体 session_id 不一致")
+    state = session_store.get(session_id)
+    if not state or state.get("status") != "active":
+        raise HTTPException(status_code=404, detail="向导会话不存在或已结束")
+    command = req.value.strip()
+    if command in {"取消", "退出", "不办了"}:
+        matter = SOP_ENGINE.get(state["matter_id"] or "")
+        session_store.delete(session_id)
+        turn = SOP_ENGINE.start(matter["id"])
+        return _sop_response(session_id, {**state, "status": "cancelled"}, turn, status="cancelled", message="向导已取消")
+    if command in {"重来", "重新开始"}:
+        turn = SOP_ENGINE.start(state["matter_id"] or "")
+        state["slots"] = {}
+        state["history"] = []
+        state["current_slot"] = turn["current_slot"]
+        session_store.save(session_id, state)
+        return _sop_response(session_id, state, turn, message="已清空此前回答，从头开始。")
+    if command in {"换话题", "回到对话"}:
+        matter = SOP_ENGINE.get(state["matter_id"] or "")
+        session_store.delete(session_id)
+        turn = SOP_ENGINE.start(matter["id"])
+        return _sop_response(session_id, {**state, "status": "cancelled"}, turn, status="cancelled", message="已退出向导，可以在对话页继续提问。")
+    try:
+        if command in {"上一步", "返回上一步"}:
+            turn = SOP_ENGINE.back(state)
+        else:
+            if not state.get("current_slot"):
+                raise ValueError("该向导已经完成")
+            turn = SOP_ENGINE.step(state, state["current_slot"], req.value)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if turn["done"]:
+        state["status"] = "completed"
+    session_store.save(session_id, state)
+    return _sop_response(session_id, state, turn, status=state["status"])
+
+
+@app.post("/api/sop/{session_id}/cancel", response_model=SOPResponse, summary="取消办事向导")
+def sop_cancel(session_id: str) -> SOPResponse:
+    """结束并删除向导会话。"""
+    state = session_store.get(session_id)
+    if not state:
+        raise HTTPException(status_code=404, detail="向导会话不存在")
+    matter = SOP_ENGINE.get(state["matter_id"] or "")
+    session_store.delete(session_id)
+    turn = SOP_ENGINE.start(matter["id"])
+    return _sop_response(session_id, {**state, "status": "cancelled"}, turn, status="cancelled", message="向导已取消")
+
+
 # ---------------------------------------------------------------------------
 # 工具接口
 # ---------------------------------------------------------------------------
@@ -776,9 +924,8 @@ def ask(req: AskRequest) -> Any:
     "/api/tools/{name}",
     response_model=ToolResponse,
     summary="工具调用",
-    responses=NOT_IMPLEMENTED,
 )
-def call_tool(
+def call_tool_endpoint(
     name: str,
     city: str | None = None,
     keyword: str | None = None,
@@ -786,23 +933,27 @@ def call_tool(
     dept: str | None = None,
     building: str | None = None,
 ) -> ToolResponse:
-    """按工具名执行查询。
-
-    Args:
-        name: 工具名，如 weather、calendar、contact、classroom。
-        city: 天气工具使用的城市名。
-        keyword: 校历工具使用的节点关键词。
-        month: 校历工具使用的月份。
-        dept: 电话工具使用的部门名。
-        building: 空教室工具使用的楼栋名。
-
-    Returns:
-        工具结构化结果与一句话摘要。
-
-    Raises:
-        HTTPException: 501，尚未实现。
-    """
-    raise _not_implemented("工具调用")
+    """按工具名执行查询；当前只接通 Open-Meteo 天气。"""
+    allowed = {
+        "weather": {"city": city},
+        "calendar": {"keyword": keyword, "month": month},
+        "contact": {"dept": dept},
+        "classroom": {"building": building},
+    }
+    if name not in allowed:
+        raise HTTPException(status_code=404, detail=f"未知工具：{name}")
+    if name != "weather":
+        raise HTTPException(status_code=501, detail=f"{name} 工具尚未实现（数据源待确认）")
+    params = {key: value for key, value in allowed[name].items() if value is not None}
+    if not city:
+        raise HTTPException(status_code=422, detail="查询天气必须提供 city 参数，不能默认地点")
+    try:
+        result = call_tool(name, params, timeout=8.0)
+    except NotImplementedError as exc:
+        raise HTTPException(status_code=501, detail=f"{name} 工具尚未实现") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return ToolResponse(**result)
 
 
 # ---------------------------------------------------------------------------
@@ -812,21 +963,13 @@ def call_tool(
     "/api/feedback",
     response_model=FeedbackResponse,
     summary="用户反馈",
-    responses=NOT_IMPLEMENTED,
 )
 def feedback(req: FeedbackRequest) -> FeedbackResponse:
-    """记录用户对回答的评价。
-
-    Args:
-        req: 消息 ID、赞踩与可选评论。
-
-    Returns:
-        记录结果。
-
-    Raises:
-        HTTPException: 501，尚未实现。
-    """
-    raise _not_implemented("用户反馈")
+    """记录用户对回答的评价，每个 msg_id 只保存最新一条。"""
+    if not req.msg_id.strip():
+        raise HTTPException(status_code=422, detail="msg_id 不能为空")
+    save_feedback(req.msg_id, req.rating, req.comment)
+    return FeedbackResponse(ok=True)
 
 
 # ---------------------------------------------------------------------------

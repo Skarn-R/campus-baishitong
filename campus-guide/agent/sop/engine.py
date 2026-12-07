@@ -1,126 +1,161 @@
 # -*- coding: utf-8 -*-
-"""办事向导状态机。
-
-每个事项有若干槽位；缺哪个问哪个，问齐后生成可勾选清单。
-"""
+"""办事向导槽位状态机。"""
 from __future__ import annotations
 
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
+import yaml
+
 from agent.session import SessionState
 
 
 class SlotSpec(TypedDict):
-    """一个待追问的槽位。"""
-
     key: str
     ask: str
     options: NotRequired[list[str]]
 
 
 class MaterialSpec(TypedDict):
-    """一项办理材料。"""
-
     item: str
     where: str
-    copies: NotRequired[int]
 
 
 class MatterSpec(TypedDict):
-    """一个办事事项的完整配置。"""
-
     id: str
     name: str
     aliases: list[str]
     slots: list[SlotSpec]
+    steps: list[str]
     materials: list[MaterialSpec]
     deadline: str
     office: str
     phone: str
     tips: list[str]
+    source_title: str
+    draft_notice: str
 
 
 class ChecklistItem(TypedDict):
-    """清单卡中的一项材料。"""
-
     item: str
     where: str
-    copies: NotRequired[int]
     done: bool
 
 
 class SOPTurn(TypedDict):
-    """状态机单步输出。"""
-
     matter_id: str
+    matter_name: str
     ask: str | None
+    current_slot: str | None
     missing_slots: list[str]
     checklist: list[ChecklistItem]
+    steps: list[str]
+    office: str
+    deadline: str
     done: bool
+    draft_notice: str
 
 
 class SOPEngine:
-    """读状态 → 找缺失槽位 → 生成追问 → 更新状态。"""
+    """读取 YAML 配置并驱动多轮槽位追问。"""
 
     def __init__(self, matters_dir: Path) -> None:
-        """加载事项配置目录。
+        self.matters_dir = matters_dir
+        self._matters: dict[str, MatterSpec] = {}
+        for path in sorted(matters_dir.glob("*.yaml")):
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            matter = self._validate(data, path)
+            if matter["id"] in self._matters:
+                raise ValueError(f"事项 ID 重复：{matter['id']}")
+            self._matters[matter["id"]] = matter
 
-        Args:
-            matters_dir: YAML 事项配置所在目录。
-
-        Returns:
-            无。
-
-        Raises:
-            NotImplementedError: 骨架阶段尚未实现。
-        """
-        # TODO: 待实现
-        raise NotImplementedError
+    @staticmethod
+    def _validate(data: dict, path: Path) -> MatterSpec:
+        required = ("id", "name", "aliases", "slots", "steps", "materials")
+        missing = [key for key in required if key not in data]
+        if missing:
+            raise ValueError(f"{path.name} 缺少字段：{', '.join(missing)}")
+        slot_keys = [slot.get("key") for slot in data["slots"]]
+        if len(slot_keys) != len(set(slot_keys)):
+            raise ValueError(f"{path.name} 槽位 key 重复")
+        for slot in data["slots"]:
+            if not slot.get("key") or not slot.get("ask"):
+                raise ValueError(f"{path.name} 槽位必须包含 key 和 ask")
+        return {
+            "id": str(data["id"]),
+            "name": str(data["name"]),
+            "aliases": [str(item) for item in data["aliases"]],
+            "slots": data["slots"],
+            "steps": [str(item) for item in data["steps"]],
+            "materials": data["materials"],
+            "deadline": str(data.get("deadline") or "资料未提供"),
+            "office": str(data.get("office") or "资料未提供"),
+            "phone": str(data.get("phone") or "资料未提供"),
+            "tips": [str(item) for item in data.get("tips", [])],
+            "source_title": str(data.get("source_title") or "示例资料"),
+            "draft_notice": str(data.get("draft_notice") or "示例资料草稿，非学校正式规定，请以学校最新通知为准。"),
+        }
 
     def list_matters(self) -> list[MatterSpec]:
-        """返回全部已配置事项。
+        return list(self._matters.values())
 
-        Returns:
-            事项配置列表。
+    def get(self, matter_id: str) -> MatterSpec:
+        try:
+            return self._matters[matter_id]
+        except KeyError as exc:
+            raise KeyError("事项不存在") from exc
 
-        Raises:
-            NotImplementedError: 骨架阶段尚未实现。
-        """
-        # TODO: 待实现
-        raise NotImplementedError
+    def find(self, query: str) -> MatterSpec | None:
+        text = query.strip().casefold()
+        if not text:
+            return None
+        candidates = sorted(self._matters.values(), key=lambda item: len(item["name"]), reverse=True)
+        return next((item for item in candidates if any(alias.casefold() in text for alias in [item["name"], *item["aliases"]])), None)
 
     def start(self, matter_id: str) -> SOPTurn:
-        """开始办理一个事项。
-
-        Args:
-            matter_id: 事项 ID。
-
-        Returns:
-            第一个追问或完整清单。
-
-        Raises:
-            KeyError: 事项不存在。
-            NotImplementedError: 骨架阶段尚未实现。
-        """
-        # TODO: 待实现
-        raise NotImplementedError
+        matter = self.get(matter_id)
+        state: SessionState = {
+            "session_id": "", "route": "procedure", "matter_id": matter_id,
+            "slots": {}, "history": [], "current_slot": None, "status": "active",
+        }
+        return self._turn(matter, state)
 
     def step(self, state: SessionState, slot: str, value: str) -> SOPTurn:
-        """写入一个槽位并推进状态机。
+        matter_id = state.get("matter_id")
+        if not matter_id:
+            raise ValueError("会话没有关联事项")
+        matter = self.get(matter_id)
+        specs = {item["key"]: item for item in matter["slots"]}
+        if slot not in specs:
+            raise KeyError(f"无效槽位：{slot}")
+        value = value.strip()
+        if not value:
+            raise ValueError("回答不能为空")
+        options = specs[slot].get("options")
+        if options and value not in options:
+            raise ValueError(f"请从以下选项中回答：{'、'.join(options)}")
+        state["slots"][slot] = value
+        state["history"].append({"slot": slot, "value": value})
+        return self._turn(matter, state)
 
-        Args:
-            state: 当前会话状态。
-            slot: 槽位键。
-            value: 用户提供的值。
+    def back(self, state: SessionState) -> SOPTurn:
+        """撤销最近一次槽位回答，重新询问该槽位。"""
+        if state["history"]:
+            last = state["history"].pop()
+            state["slots"].pop(last["slot"], None)
+        return self._turn(self.get(state["matter_id"] or ""), state)
 
-        Returns:
-            下一个追问或完整清单。
-
-        Raises:
-            KeyError: 槽位不存在。
-            ValueError: 槽位值非法。
-            NotImplementedError: 骨架阶段尚未实现。
-        """
-        # TODO: 待实现
-        raise NotImplementedError
+    def _turn(self, matter: MatterSpec, state: SessionState) -> SOPTurn:
+        missing = [slot["key"] for slot in matter["slots"] if not state["slots"].get(slot["key"])]
+        current = missing[0] if missing else None
+        state["current_slot"] = current
+        return {
+            "matter_id": matter["id"], "matter_name": matter["name"],
+            "ask": next((slot["ask"] for slot in matter["slots"] if slot["key"] == current), None),
+            "current_slot": current, "missing_slots": missing,
+            "checklist": [{"item": item["item"], "where": str(item.get("where") or "资料未提供"), "done": False} for item in matter["materials"]] if not missing else [],
+            "steps": matter["steps"] if not missing else [],
+            "office": matter["office"] if not missing else "",
+            "deadline": matter["deadline"] if not missing else "",
+            "done": not missing, "draft_notice": matter["draft_notice"],
+        }

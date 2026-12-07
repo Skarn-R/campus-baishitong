@@ -1,6 +1,0 @@
-.env
-__pycache__/
-*.pyc
-data/chunks.jsonl
-data/docs.json
-shots/

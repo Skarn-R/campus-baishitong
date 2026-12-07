@@ -74,7 +74,7 @@ Chroma 向量库 + BM25 索引
 - 编排层：规则路由、材料约束生成、无 Key 抽取式兜底、逐句引用校验、拒答阈值。
 - 管理认证：`.env ADMIN_PASSWORD` + 内存 token（8h）+ `X-Admin-Token`。
 - 知识库管理：异步上传任务、单文档增量索引、同标题自动版本替代、禁用/切块预览。
-- 接口：检索问答、管理登录/登出/任务、上传/入库、文档切块/禁用已实现；`/api/tools`、`/api/feedback` 仍为 501。
+- 接口：检索问答、管理认证与知识库管理、通知、办事向导、天气工具和反馈已实现；校历/电话/空教室仍返回 501。
 - 流式问答：`/api/ask` 在 `stream=true` 时以 SSE 推送 meta → citations → delta* → final；模型只输出带 `[n]` 的纯文本，置信度由后端按引用校验计算。
 - 通知：`kb/notices.py` 存储，`data/notices.json`；手动发布 + 文档入库/替代/禁用自动生成；侧栏显示最新 3 条，详情与“全部通知”用弹窗。
 - 前端：主界面 3 页 + 管理后台 5 模块；空态已接真实 ask/docs/stats/upload/tasks，演示模式使用 `web/demo_data.py`。

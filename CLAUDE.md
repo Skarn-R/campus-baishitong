@@ -137,7 +137,9 @@ kb/parse.py · kb/clean.py · kb/chunk.py
 - 管理认证：`.env` 的 `ADMIN_PASSWORD`；`POST /api/admin/login` 签发内存 token（默认 8 小时），上传/入库/任务/切块/禁用校验 `X-Admin-Token`。
 - 知识库管理：上传要求 `dept` 与 `effective_date`，后台线程异步入库；同标题且新日期更晚时旧版标记“已被替代”；禁用只标记“已失效”并从检索排除，不物理删除。
 - `web/app.py` 主界面三页：对话、办事向导、管理后台；进入管理后台后左侧栏切换为后台导航（概览 / 知识库管理 / 通知管理 / 入库任务 / 评测看板），并提供“返回主界面”。主界面导航下方显示「最近通知」；默认空态调用真实 HTTP，左侧「演示模式」使用 `web/demo_data.py` 的本地示例数据。
-- 流式问答：`/api/ask` 传 `stream=true` 返回 SSE（meta → citations → delta* → final → 出错为 error）；模型只输出带 `[n]` 的纯文本，置信度由 `agent/api.py` 的 `_grade` 按引用校验计算；`stream=false` 保持完整 JSON，评测使用。前端 `web/app.py` 的 `stream_ask` + `st.write_stream` 消费。
+- 流式问答：`/api/ask` 传 `stream=true` 返回 SSE（meta → citations → delta* → final → 出错为 error）；模型只输出带 `[n]` 的纯文本，置信度由 `agent/api.py` 的 `_grade` 按引用校验计算；`stream=false` 保持完整 JSON，评测使用。前端 `web/app.py` 用单一固定占位符逐步 `st.empty().text()`，避免 `st.write_stream` 动态 Markdown 子树造成 React `removeChild` 错误。
+- 办事向导：`agent/sop/matters/*.yaml` 当前基于旧版 `app/data/matters.json` 示例，必须向用户标注“草稿、非正式规定”；缺少正式资料的地点、电话、标准不得猜。接口 `/api/matters`、`/api/sop/start`、`/api/sop/{session_id}/step`、`/api/sop/{session_id}/cancel`；会话以内存保存，支持逐槽追问、上一步、重来、取消/换话题。
+- 工具与反馈：`GET /api/tools/weather?city=...` 用 Open-Meteo 当天预报，网络错误结构化降级；城市必填、不默认为校区。calendar/contact/classroom 数据源未确认，仍 501。`/api/feedback` 写入 `data/feedback.jsonl`（忽略），同 msg_id 覆盖最新，不采集身份/IP。
 - 通知：`kb/notices.py` 存 `data/notices.json`（已忽略）；`kb/manage.py` 在入库/替代/禁用时调用 `add_auto_notice`；接口 `GET /api/notices`（公开）与 `/api/admin/notices`（增删改，需令牌）。
 - 一次 `/api/ask` 的目标链路：意图路由（qa/procedure/chitchat/invalid）→ 检索 → 生成 → 逐句引用校验 → 三档置信度/拒答 → 结构化回答卡片。
 - 数据流：`data/raw` → 解析（保留页码）→ 清洗 → 切块（400—600 字、重叠 80 字）→ Chroma + BM25 → 检索 → 编排。

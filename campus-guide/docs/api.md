@@ -2,7 +2,7 @@
 
 已实现：`/api/search`、`/api/ask`、`/api/docs`、`/api/stats`、`/api/upload`、`/api/ingest`、
 管理员登录/登出/任务、文档切块预览与禁用、通知（公开列表 + 管理端增删改）。`/api/ask` 支持 SSE 流式。
-`/api/tools/{name}`、`/api/feedback` 仍返回 `501`。
+`/api/tools/{name}`、`/api/feedback` 已实现（weather 接入 Open-Meteo；其他工具因数据源待确认仍返回 `501`）。
 请求与响应字段在此冻结；实现阶段不得擅自增删字段。
 
 ## 通用约定
@@ -91,6 +91,8 @@
 
 ## 3. `GET /api/tools/{name}` · 工具层
 
+`weather` 接入 Open-Meteo：必填 `city`，查询该城市当地时区的当天预报（日最高/最低温、天气、最高降水概率、逐小时温度/降水）。天气服务超时或不可用时仍返回 200，`data.available=false` 并提供 `summary` 降级提示。未提供城市返回 422。`calendar`、`contact`、`classroom` 暂返回 501（数据源待确认）；未知工具返回 404。
+
 | 查询参数 | 适用工具 | 说明 |
 |---|---|---|
 | `city` | weather | 城市名 |
@@ -99,12 +101,12 @@
 | `dept` | contact | 部门名 |
 | `building` | classroom | 楼栋名 |
 
-响应：`{name, data, summary}`。错误：`501`。
+响应：`{name, data, summary}`。错误：天气服务错误不转为 HTTP 错误，响应体 `data.available=false`；其余未实现工具返回 `501`。
 
 ## 4. `POST /api/feedback` · 编排层
 
 请求：`{msg_id, rating: "up"|"down", comment?}`。
-响应：`{ok}`。错误：`501`。
+响应：`{ok}`。每个 `msg_id` 仅保留最新反馈，记录到 `data/feedback.jsonl`（本地忽略，不提交）；不记录用户身份或 IP。`msg_id` 1–80 字，`comment` 最长 1000 字。
 
 ## 5. `GET /api/stats` · 横切·评测运维
 
@@ -188,6 +190,10 @@
 
 把文档标记为“已失效”，从检索中排除，不物理删除原文。
 响应：`{ok, doc_id}`。错误：`401`、`404`、`503`。
+
+## 21. `GET /api/matters`、`POST /api/sop/start`、`POST /api/sop/{session_id}/step`、`POST /api/sop/{session_id}/cancel` · 办事向导
+
+事项列表返回三个 YAML 事项。`/api/sop/start` 请求 `{matter_id, session_id?}`，返回 `SOPResponse`（新建/复用 session_id、当前问题、缺失槽位、草稿提示）。step 请求 `{session_id, value}`；输入“上一步”回退，输入“重来”重置，输入“取消/退出”或“换话题”终止。完成后返回 steps、checklist、office、deadline。会话暂存内存，服务重启后清空。事项文件基于旧版项目示例资料，明确标注草稿，不构成正式校规。
 
 ## 16. `GET /api/notices` · 通知（对外）
 

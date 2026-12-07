@@ -1,23 +1,67 @@
-# OS / editor
+# =====================================================================
+# 校园百事通 · 统一 .gitignore（仓库根目录唯一一份）
+# 路径中含斜杠的规则相对于仓库根目录；不含斜杠的规则匹配任意层级。
+# =====================================================================
+
+# ---- 密钥与本地配置（绝不提交；仅保留 .env.example）----
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+.claude/settings.local.json
+
+# ---- Python 环境与缓存 ----
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# ---- 系统与编辑器 ----
 .DS_Store
 Thumbs.db
 desktop.ini
+.idea/
+.vscode/*
+!.vscode/settings.json
+*.swp
+*~
 
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-venv/
+# ---- 日志与临时文件 ----
+*.log
+*.tmp
+nul
 
-# Secrets / local config
-.env
-.env.local
+# ---- campus-guide：运行时生成物 ----
+# 向量库与索引（由 kb.build_all / 上传入库生成）
+campus-guide/data/chroma/
+campus-guide/data/chunks.jsonl
+campus-guide/data/docs.json
+campus-guide/data/parsed/*
+!campus-guide/data/parsed/.gitkeep
+# 运行时业务数据（通知、用户反馈）
+campus-guide/data/notices.json
+campus-guide/data/feedback.jsonl
+# 上传的原始资料（含用户上传文件，不入库）
+campus-guide/data/raw/*
+!campus-guide/data/raw/.gitkeep
+# 评测输出
+campus-guide/eval/results/
 
-# Generated index & local screenshots
+# ---- app（旧版 MVP）：运行时生成物 ----
+# 注意：app/data/raw/ 下的 3 份示例 txt 继续跟踪，供评审与演示兜底
 app/data/chunks.jsonl
 app/data/docs.json
 app/shots/
 
-# Official contest materials (kept local)
+# ---- 赛事官方材料与本地参考文档（只保留在本地）----
 附件/
-大赛报名通知*.docx
+/*.docx
+/*.pptx
+/*.xlsx
+/*.pdf

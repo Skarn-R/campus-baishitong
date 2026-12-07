@@ -65,13 +65,14 @@ def test_admin_ingest_requires_token() -> None:
 
 
 CASES = [
-    ("get", "/api/tools/weather", {"params": {"city": "南宁"}}),
-    ("post", "/api/feedback", {"json": {"msg_id": "m", "rating": "up"}}),
+    ("get", "/api/tools/calendar", {"params": {"keyword": "考试"}}, 501),
+    ("get", "/api/tools/contact", {"params": {"dept": "研究生院"}}, 501),
+    ("get", "/api/tools/classroom", {"params": {"building": "教学楼"}}, 501),
 ]
 
 
-@pytest.mark.parametrize("method,path,kwargs", CASES)
-def test_remaining_endpoints_return_501(method: str, path: str, kwargs: dict) -> None:
-    """本轮范围外的接口仍返回 501。"""
+@pytest.mark.parametrize("method,path,kwargs,expected", CASES)
+def test_unimplemented_tools_still_return_501(method: str, path: str, kwargs: dict, expected: int) -> None:
+    """没有约定数据源的校园工具继续返回 501。"""
     response = client.request(method, path, **kwargs)
-    assert response.status_code == 501, response.text
+    assert response.status_code == expected, response.text

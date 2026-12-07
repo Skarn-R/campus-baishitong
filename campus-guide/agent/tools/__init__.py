@@ -1,10 +1,8 @@
 # -*- coding: utf-8 -*-
-"""工具层：函数注册与统一分发。
-
-工具由大模型通过 function calling 选择；每个工具都必须带超时与降级。
-"""
+"""校园信息工具函数注册与统一分发。"""
 from __future__ import annotations
 
+from importlib import import_module
 from typing import Any, TypedDict
 
 
@@ -22,24 +20,20 @@ TOOL_MODULES: dict[str, str] = {
     "contact": "agent.tools.contact",
     "classroom": "agent.tools.classroom",
 }
-"""工具名到实现模块的映射。"""
 
 
-def call_tool(name: str, params: dict[str, Any], timeout: float) -> ToolResult:
-    """按名称调用工具。
-
-    Args:
-        name: 工具名，取值见 TOOL_MODULES。
-        params: 工具参数。
-        timeout: 超时秒数。
-
-    Returns:
-        结构化结果与一句话摘要。
-
-    Raises:
-        KeyError: 工具名不存在。
-        TimeoutError: 工具调用超时。
-        NotImplementedError: 骨架阶段尚未实现。
-    """
-    # TODO: 待实现
-    raise NotImplementedError
+def call_tool(name: str, params: dict[str, Any], timeout: float = 8.0) -> ToolResult:
+    """按名称调用工具，不允许未知参数泄漏到适配器。"""
+    module_path = TOOL_MODULES.get(name)
+    if not module_path:
+        raise KeyError(f"未知工具：{name}")
+    module = import_module(module_path)
+    function_name = {"weather": "get_weather", "calendar": "get_calendar", "contact": "get_contact", "classroom": "get_classroom"}[name]
+    function = getattr(module, function_name)
+    try:
+        result = function(timeout=timeout, **params)
+    except TypeError as exc:
+        raise ValueError(f"{name} 工具参数无效：{exc}") from exc
+    if not isinstance(result, dict) or not {"name", "data", "summary"} <= result.keys():
+        raise RuntimeError(f"{name} 工具返回结构无效")
+    return result

@@ -50,14 +50,14 @@
 - [X] `agent/llm.py`：DeepSeek 客户端 + 无 Key 兜底
 - [X] `agent/router.py`：规则意图路由
 - [X] `agent/generate.py`：材料约束生成 + 抽取式回答
-- [ ] `agent/session.py`：会话存储实现
-- [ ] `agent/sop/engine.py`：槽位状态机
-- [ ] `agent/sop/matters/*.yaml`：差旅报销、校园卡补办、缓考
-- [ ] `agent/tools/`：天气、校历、电话、空教室
+- [X] `agent/session.py`：内存会话存储实现
+- [X] `agent/sop/engine.py`：槽位状态机
+- [X] `agent/sop/matters/*.yaml`：差旅报销、校园卡补办、缓考（示例草稿，待正式资料核实）
+- [X] `agent/tools/`：天气（Open-Meteo）；校历、电话、空教室待数据源
 - [X] `agent/api.py`：/api/search、/api/ask、/api/docs、/api/stats
 - [X] `agent/api.py`：/api/admin/login、/api/admin/logout、/api/admin/tasks
 - [X] `agent/api.py`：/api/upload（异步）、/api/ingest、文档切块/禁用
-- [ ] `agent/api.py`：/api/tools、/api/feedback
+- [X] `agent/api.py`：/api/tools/weather、/api/feedback；其余工具仍 501
 
 ### 入口层
 
@@ -74,6 +74,7 @@
 - [X] 接真实 `/api/ask`、`/api/docs`、`/api/stats`
 - [X] 管理登录、知识库上传/任务/切块/禁用
 - [X] 对话流式输出（SSE：meta / citations / delta / final）
+- [X] 流式 UI React removeChild：单一固定占位符逐段纯文本更新
 - [X] 通知模块：侧栏最新 3 条 + 详情弹窗 + 全部通知弹窗，后台“通知管理”
 - [ ] 手机端自适应实测
 
@@ -107,6 +108,6 @@
 - `DEEPSEEK_API_KEY` 尚未填写，当前走抽取式回答；填入 `campus-guide/.env` 后自动切换。
 - 管理员 token 存在进程内存，默认 8 小时有效，服务重启后需重新登录。
 - 示例文档已复制到 `data/raw/`（被 `.gitignore` 忽略，未提交）；正式校园资料仍需收集。
-- 办事向导、工具调用（`/api/tools`）、反馈（`/api/feedback`）、评测仍待实现。
+- 校历/电话/空教室工具与评测仍待实现；办事向导与天气/反馈已完成，但事项 YAML 是示例草稿，正式资料到齐后需复核。
 - 流式首字延迟约 3—5 秒，来自大模型本身（提示词含 5 段材料）；后续可缩短材料或换更快的模型。
 - 置信度改由后端按引用校验计算，同一问题多次提问可能在 high / medium 间浮动。

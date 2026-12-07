@@ -27,6 +27,10 @@ EXPECTED_PATHS = {
     "/api/notices",
     "/api/admin/notices",
     "/api/admin/notices/{notice_id}",
+    "/api/matters",
+    "/api/sop/start",
+    "/api/sop/{session_id}/step",
+    "/api/sop/{session_id}/cancel",
 }
 
 
