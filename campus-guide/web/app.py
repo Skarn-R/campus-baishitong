@@ -874,11 +874,56 @@ def render_admin_eval() -> None:
         st.caption("演示数据仅用于界面验收；真实指标需运行 eval/run_eval.py。")
         return
     st.markdown('<div class="cg-section">评测看板</div>', unsafe_allow_html=True)
-    st.info("评测指标需运行 eval/run_eval.py 后由 /api/stats 提供；当前为骨架。")
-    st.code(
-        f"API_BASE_URL={API_BASE_URL}\nPython={platform.python_version()}\n演示模式=关闭",
-        language="text",
+    status, data = api_request("GET", "/api/eval/summary")
+    if status != 200 or not isinstance(data, dict):
+        st.error(f"无法读取评测汇总：{status} {data}")
+        return
+    if not data.get("available"):
+        st.info("还没有评测结果。运行下面命令后会在这里显示指标：")
+        st.code(
+            ".venv\\Scripts\\python.exe -m eval.run_eval --api-base http://127.0.0.1:8000",
+            language="bat",
+        )
+        st.caption("评测集基于 3 篇示例文档，属于基线评测；正式资料到位后需重新出题。")
+        return
+
+    meta = data.get("run_meta") or {}
+    st.caption(
+        f"生成于 {data.get('generated_at')}｜{data.get('total_questions')} 题｜"
+        f"知识库 {meta.get('docs', '—')} 篇 / {meta.get('chunks', '—')} 块｜"
+        f"模型 {meta.get('model') or '—'}｜耗时 {meta.get('duration_seconds', '—')} 秒"
     )
+
+    def _group_table(title: str, group: list[dict[str, Any]]) -> None:
+        if not group:
+            return
+        st.markdown(f'<div class="cg-section">{title}</div>', unsafe_allow_html=True)
+        rows = [
+            {
+                "组别": item["label"],
+                "题数": item["questions"],
+                "出处命中率": f"{item['cite_hit_rate']:.1%}",
+                "答案正确率": f"{item['answer_correct_rate']:.1%}" if item.get("answer_questions") else "—",
+                "拒答正确率": f"{item['refuse_correct_rate']:.1%}" if item.get("refuse_questions") else "—",
+                "引用校验通过率": f"{item['citation_pass_rate']:.1%}",
+                "平均延迟": f"{item['avg_latency_ms']} ms",
+            }
+            for item in group
+        ]
+        st.dataframe(rows, width="stretch", hide_index=True)
+
+    compare_rag = data.get("compare_rag") or []
+    full = next((item for item in compare_rag if item["mode"] == ""), None)
+    cols = st.columns(4)
+    if full:
+        cols[0].metric("答案正确率", f"{full['answer_correct_rate']:.1%}" if full.get("answer_questions") else "—")
+        cols[1].metric("出处命中率", f"{full['cite_hit_rate']:.1%}")
+        cols[2].metric("拒答正确率", f"{full['refuse_correct_rate']:.1%}" if full.get("refuse_questions") else "—")
+        cols[3].metric("平均延迟", f"{full['avg_latency_ms']} ms")
+    _group_table("三组对照：有检索 / 无检索 / 有材料无引用", compare_rag)
+    _group_table("三组对照：混合召回 / 仅BM25 / 仅向量", data.get("compare_recall") or [])
+    _group_table("消融实验", data.get("ablation") or [])
+    st.caption("指标由 eval/run_eval.py 生成，判定为纯规则指标；逐题明细见 eval/results/per_question.csv。")
 
 
 def render_admin() -> None:

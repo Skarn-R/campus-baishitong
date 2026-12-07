@@ -77,7 +77,10 @@ Chroma 向量库 + BM25 索引
 - 接口：检索问答、管理认证与知识库管理、通知、办事向导、天气工具和反馈已实现；校历/电话/空教室仍返回 501。
 - 流式问答：`/api/ask` 在 `stream=true` 时以 SSE 推送 meta → citations → delta* → final；模型只输出带 `[n]` 的纯文本，置信度由后端按引用校验计算。
 - 通知：`kb/notices.py` 存储，`data/notices.json`；手动发布 + 文档入库/替代/禁用自动生成；侧栏显示最新 3 条，详情与“全部通知”用弹窗。
-- 前端：主界面 3 页 + 管理后台 5 模块；空态已接真实 ask/docs/stats/upload/tasks，演示模式使用 `web/demo_data.py`。
+- 配置：`campus-guide/config.py` 统一加载 `.env` 并读取全部键；各模块不再直接读 `os.environ`。
+- 日志：HTTP 中间件输出结构化访问日志（方法/路径/状态码/耗时/请求 ID，不含问题原文与 IP）；检索不足、模型失败、天气降级写 warn。
+- 评测：`data/eval/questions.csv` 30 题基线集；`eval/run_eval.py` 走 HTTP 跑两组三组对照与四项消融，产物写入 `eval/results/` 并自动生成 `eval/report.md`；`GET /api/eval/summary` 供看板读取。
+- 前端：主界面 3 页 + 管理后台 5 模块；空态已接真实 ask/docs/stats/upload/tasks/notices/eval，演示模式使用 `web/demo_data.py`。
 
 ## 目录与分工映射
 

@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
-from pathlib import Path
 from typing import Literal, TypedDict
 
 import httpx
-from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+import config
 
 Role = Literal["system", "user", "assistant", "tool"]
 
@@ -117,11 +114,11 @@ class DeepSeekClient(LLMClient):
 
 def load_llm_from_env() -> LLMClient | None:
     """按 .env 配置创建 DeepSeek 客户端；没有 Key 时返回 None。"""
-    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    api_key = config.deepseek_api_key()
     if not api_key:
         return None
     return DeepSeekClient(
         api_key=api_key,
-        base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
-        model=os.environ.get("LLM_MODEL", "deepseek-chat"),
+        base_url=config.deepseek_base_url(),
+        model=config.llm_model(),
     )

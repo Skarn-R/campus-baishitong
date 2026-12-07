@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import json
-import os
+import logging
 import secrets
 import threading
 import time
@@ -18,10 +18,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+import config
 from agent.feedback import save_feedback
 from agent.generate import AnswerGenerator, cited_indices
 from agent.llm import load_llm_from_env
@@ -39,6 +40,21 @@ from retrieval.service import RetrievalService
 from retrieval.store import create_chroma_client, get_or_create_collection
 from retrieval.text import split_sentences
 
+logger = logging.getLogger("campus_guide")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    logger.addHandler(_handler)
+logger.setLevel(config.log_level())
+logger.propagate = False
+
+
+def _log_event(level: int, event: str, **fields: Any) -> None:
+    """输出一行结构化日志；不包含用户问题原文与个人信息。"""
+    payload = {"event": event, **fields}
+    logger.log(level, json.dumps(payload, ensure_ascii=False))
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """服务启动后在后台预热索引，避免第一次提问时才加载 Chroma 与 BM25。"""
@@ -53,7 +69,38 @@ app = FastAPI(
     description="基于 RAG 的校园智能向导 Agent（最小闭环）",
 )
 
-NOT_IMPLEMENTED = {501: {"description": "骨架阶段尚未实现"}}
+
+
+@app.middleware("http")
+async def _access_log(request: Request, call_next: Any) -> Any:
+    """记录结构化访问日志：方法、路径、状态码、耗时；不记录问题原文与 IP。"""
+    request_id = uuid.uuid4().hex[:8]
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        elapsed = int((time.perf_counter() - started) * 1000)
+        _log_event(
+            logging.ERROR,
+            "request_failed",
+            request_id=request_id,
+            method=request.method,
+            path=request.url.path,
+            latency_ms=elapsed,
+        )
+        raise
+    elapsed = int((time.perf_counter() - started) * 1000)
+    _log_event(
+        logging.INFO,
+        "request",
+        request_id=request_id,
+        method=request.method,
+        path=request.url.path,
+        status=response.status_code,
+        latency_ms=elapsed,
+    )
+    response.headers["X-Request-Id"] = request_id
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -71,11 +118,19 @@ class Citation(BaseModel):
 
     idx: int
     chunk_id: str
+    doc_id: str = ""
     doc_title: str
     section_path: str
     page: int | None = None
     snippet: str
     source_url: str | None = None
+
+
+class CitationProblemOut(BaseModel):
+    """引用校验发现的一条问题。"""
+
+    sentence: str
+    reason: str
 
 
 class ChecklistItem(BaseModel):
@@ -117,6 +172,7 @@ class SearchChunk(BaseModel):
     """检索命中的知识块。"""
 
     chunk_id: str
+    doc_id: str = ""
     text: str
     doc_title: str
     section_path: str
@@ -141,6 +197,17 @@ class AskUser(BaseModel):
     college: str | None = None
 
 
+ABLATION_MODES = (
+    "vector_only",
+    "bm25_only",
+    "no_rrf",
+    "no_rerank",
+    "no_cite",
+    "no_retrieval",
+)
+"""评测用消融模式；None 表示完整系统。"""
+
+
 class AskRequest(BaseModel):
     """问答请求。"""
 
@@ -148,6 +215,14 @@ class AskRequest(BaseModel):
     session_id: str | None = None
     user: AskUser | None = None
     stream: bool = False
+    ablation: Literal[
+        "vector_only",
+        "bm25_only",
+        "no_rrf",
+        "no_rerank",
+        "no_cite",
+        "no_retrieval",
+    ] | None = None
 
 
 class AskResponse(BaseModel):
@@ -160,7 +235,9 @@ class AskResponse(BaseModel):
     checklist: list[ChecklistItem] = Field(default_factory=list)
     confidence: Confidence
     followups: list[str] = Field(default_factory=list)
+    problems: list[CitationProblemOut] = Field(default_factory=list)
     latency_ms: int
+    ablation: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -393,6 +470,35 @@ class SOPStepRequest(BaseModel):
     value: str
 
 
+class EvalModeMetric(BaseModel):
+    """某个评测模式的汇总指标。"""
+
+    mode: str
+    label: str
+    questions: int
+    answered: int
+    answer_questions: int = 0
+    refuse_questions: int = 0
+    cite_hit_rate: float
+    answer_correct_rate: float
+    refuse_correct_rate: float
+    citation_pass_rate: float
+    avg_latency_ms: int
+    p50_latency_ms: int
+
+
+class EvalSummaryResponse(BaseModel):
+    """评测汇总；本地没有运行结果时 available 为 False。"""
+
+    available: bool
+    generated_at: str | None = None
+    total_questions: int = 0
+    run_meta: dict[str, Any] = Field(default_factory=dict)
+    compare_rag: list[EvalModeMetric] = Field(default_factory=list)
+    compare_recall: list[EvalModeMetric] = Field(default_factory=list)
+    ablation: list[EvalModeMetric] = Field(default_factory=list)
+
+
 class SOPResponse(BaseModel):
     """办事向导回合响应。"""
 
@@ -421,8 +527,7 @@ _TOKENS: dict[str, float] = {}
 
 
 def _token_ttl() -> int:
-    raw = os.environ.get("ADMIN_TOKEN_TTL_SECONDS", "").strip()
-    return int(raw) if raw.isdigit() else 28800
+    return config.admin_token_ttl_seconds()
 
 
 def _issue_token() -> tuple[str, int]:
@@ -448,7 +553,7 @@ def require_admin(
     Raises:
         HTTPException: 503 未配置口令；401 缺少或无效令牌。
     """
-    password = os.environ.get("ADMIN_PASSWORD", "").strip()
+    password = config.admin_password()
     if not password:
         raise HTTPException(status_code=503, detail="未配置 ADMIN_PASSWORD")
     if not x_admin_token:
@@ -461,18 +566,6 @@ def require_admin(
             raise HTTPException(status_code=401, detail="令牌无效或已过期")
 
 
-def _not_implemented(feature: str) -> HTTPException:
-    """构造统一的未实现异常。
-
-    Args:
-        feature: 能力名称。
-
-    Returns:
-        状态码 501 的 HTTPException。
-    """
-    return HTTPException(status_code=501, detail=f"{feature}尚未实现")
-
-
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data"
 MATTERS_DIR = Path(__file__).resolve().parent / "sop" / "matters"
@@ -483,7 +576,9 @@ _LATENCIES: list[int] = []
 
 
 def _load_chunks() -> list[dict[str, Any]]:
-    path = DATA_DIR / "chunks.jsonl"
+    path = config.chunks_path()
+    if not path.is_absolute():
+        path = ROOT / path
     if not path.exists():
         return []
     chunks: list[dict[str, Any]] = []
@@ -508,16 +603,21 @@ def _build_state() -> dict[str, Any]:
     collection = None
     if chunks:
         try:
-            client = create_chroma_client(os.environ.get("VECTOR_STORE_DIR", str(DATA_DIR / "chroma")))
+            vector_dir = config.vector_store_dir()
+            if not vector_dir.is_absolute():
+                vector_dir = ROOT / vector_dir
+            client = create_chroma_client(vector_dir)
             collection = get_or_create_collection(client, "chunks")
         except Exception:  # noqa: BLE001
             collection = None
+            _log_event(logging.WARNING, "vector_store_unavailable", fallback="bm25_only")
     retriever = HybridRetriever(
         chunks=chunks,
         embedder=LocalHashEmbedder(),
         collection=collection,
         reranker=LocalOverlapReranker(),
-        recall_n=20,
+        recall_n=config.recall_n(),
+        rrf_k=config.rrf_k(),
     )
     llm = load_llm_from_env()
     return {
@@ -648,6 +748,7 @@ def search(req: SearchRequest) -> SearchResponse:
     chunks = [
         SearchChunk(
             chunk_id=hit["chunk_id"],
+            doc_id=hit.get("doc_id", ""),
             text=hit["text"],
             doc_title=hit["doc_title"],
             section_path=hit["section_path"],
@@ -668,11 +769,20 @@ _CHITCHAT_ANSWER = "你好，我是校园百事通，可以问我报销、校园
 _REFUSE_ANSWER = "这个我暂时没查到相关规定。建议直接咨询相关部门，或换一个说法再问一次。"
 
 
+_RETRIEVAL_MODES = {
+    "vector_only": "vector_only",
+    "bm25_only": "bm25_only",
+    "no_rrf": "no_rrf",
+    "no_rerank": "no_rerank",
+}
+
+
 def _build_citations(hits: list[Any]) -> list[Citation]:
     return [
         Citation(
             idx=index,
             chunk_id=hit["chunk_id"],
+            doc_id=hit.get("doc_id", ""),
             doc_title=hit["doc_title"],
             section_path=hit["section_path"],
             page=hit["page"],
@@ -683,8 +793,15 @@ def _build_citations(hits: list[Any]) -> list[Citation]:
     ]
 
 
-def _plan_ask(query: str) -> tuple[str, list[Any], tuple[str, Confidence] | None]:
+def _plan_ask(
+    query: str,
+    ablation: str | None = None,
+) -> tuple[str, list[Any], tuple[str, Confidence] | None]:
     """路由并检索；不需要生成时直接给出答案。
+
+    Args:
+        query: 用户问题。
+        ablation: 评测用消融模式，见 ABLATION_MODES。
 
     Returns:
         (路由名, 命中的知识块, 提前给出的 (答案, 置信度)；需要生成时为 None)。
@@ -695,20 +812,43 @@ def _plan_ask(query: str) -> tuple[str, list[Any], tuple[str, Confidence] | None
         return route_name, [], (_INVALID_ANSWER, Confidence(level="low", reason="问题不在允许范围内"))
     if route_name == "chitchat":
         return route_name, [], (_CHITCHAT_ANSWER, Confidence(level="medium", reason="问候或闲聊"))
-    hits = state["service"].search(query, top_k=5)
-    refuse_threshold = float(os.environ.get("REFUSE_SCORE", "0.15"))
-    if not hits or hits[0]["score"] < refuse_threshold:
+    if ablation == "no_retrieval":
+        # 无检索直答对照组：不查知识库，直接让模型凭通用知识回答
+        return route_name, [], None
+    hits = state["service"].search(
+        query,
+        top_k=config.top_k(),
+        mode=_RETRIEVAL_MODES.get(ablation or ""),
+    )
+    if not hits or hits[0]["score"] < config.refuse_score():
+        _log_event(
+            logging.WARNING,
+            "retrieval_insufficient",
+            route=route_name,
+            ablation=ablation,
+            hits=len(hits),
+            top_score=round(float(hits[0]["score"]), 4) if hits else None,
+        )
         return route_name, [], (_REFUSE_ANSWER, Confidence(level="low", reason="知识库中没有足够依据"))
     return route_name, hits, None
 
 
-def _grade(streamed: Any, hits: list[Any]) -> Confidence:
-    """按引用校验结果给出置信度；模型不再自评。"""
+def _grade(
+    streamed: Any,
+    hits: list[Any],
+    ablation: str | None = None,
+) -> tuple[Confidence, list[dict[str, str]]]:
+    """按引用校验结果给出置信度；模型不再自评。
+
+    `no_cite` 模式下仍计算校验问题供评测统计，但不据此降级。
+    """
     answer = streamed.result["answer"]
     citation_texts = {index: hit["text"] for index, hit in enumerate(hits, 1)}
     problems = get_state()["service"].verify(answer, citation_texts)
     sentence_count = max(1, len(split_sentences(answer)))
-    if streamed.from_llm:
+    if ablation == "no_cite":
+        level = "high" if streamed.from_llm and answer.strip() else streamed.result["confidence"]
+    elif streamed.from_llm:
         if "没查到" in answer or not cited_indices(answer):
             level = "low"
         elif not problems:
@@ -721,7 +861,7 @@ def _grade(streamed: Any, hits: list[Any]) -> Confidence:
         level = streamed.result["confidence"]
         if len(problems) > max(1, sentence_count // 2):
             level = "low"
-    return Confidence(level=level, reason=_confidence_reason(level))
+    return Confidence(level=level, reason=_confidence_reason(level)), problems
 
 
 def _record_latency(started: float) -> int:
@@ -735,25 +875,28 @@ def _sse(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def _ask_stream(query: str) -> Any:
+def _ask_stream(query: str, ablation: str | None = None) -> Any:
     """SSE 事件流：meta → citations → delta* → final（出错时 error）。"""
     started = time.time()
     msg_id = f"m_{uuid.uuid4().hex[:12]}"
     try:
-        route_name, hits, early = _plan_ask(query)
+        route_name, hits, early = _plan_ask(query, ablation)
         yield _sse("meta", {"msg_id": msg_id, "route": route_name})
         citations = _build_citations(hits)
+        problems: list[dict[str, str]] = []
         if early is not None:
             answer, confidence = early
             yield _sse("delta", {"text": answer})
             citations = []
         else:
             yield _sse("citations", [item.model_dump() for item in citations])
-            streamed = get_state()["generator"].stream(query, hits)
+            streamed = get_state()["generator"].stream(
+                query, hits, allow_empty=(ablation == "no_retrieval")
+            )
             for piece in streamed:
                 yield _sse("delta", {"text": piece})
             answer = streamed.result["answer"]
-            confidence = _grade(streamed, hits)
+            confidence, problems = _grade(streamed, hits, ablation)
         response = AskResponse(
             msg_id=msg_id,
             route=route_name,  # type: ignore[arg-type]
@@ -762,10 +905,13 @@ def _ask_stream(query: str) -> Any:
             checklist=[],
             confidence=confidence,
             followups=[],
+            problems=[CitationProblemOut(**item) for item in problems],
             latency_ms=_record_latency(started),
+            ablation=ablation,
         )
         yield _sse("final", response.model_dump())
     except Exception as exc:  # noqa: BLE001
+        _log_event(logging.ERROR, "ask_stream_failed", ablation=ablation, error=type(exc).__name__)
         yield _sse("error", {"detail": f"生成失败：{exc}"})
 
 
@@ -786,22 +932,25 @@ def ask(req: AskRequest) -> Any:
 
     if req.stream:
         return StreamingResponse(
-            _ask_stream(query),
+            _ask_stream(query, req.ablation),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     started = time.time()
-    route_name, hits, early = _plan_ask(query)
+    route_name, hits, early = _plan_ask(query, req.ablation)
+    problems: list[dict[str, str]] = []
     if early is not None:
         answer, confidence = early
         citations: list[Citation] = []
     else:
-        streamed = get_state()["generator"].stream(query, hits)
+        streamed = get_state()["generator"].stream(
+            query, hits, allow_empty=(req.ablation == "no_retrieval")
+        )
         for _ in streamed:
             pass
         answer = streamed.result["answer"]
-        confidence = _grade(streamed, hits)
+        confidence, problems = _grade(streamed, hits, req.ablation)
         citations = _build_citations(hits)
     return AskResponse(
         msg_id=f"m_{uuid.uuid4().hex[:12]}",
@@ -811,7 +960,9 @@ def ask(req: AskRequest) -> Any:
         checklist=[],
         confidence=confidence,
         followups=[],
+        problems=[CitationProblemOut(**item) for item in problems],
         latency_ms=_record_latency(started),
+        ablation=req.ablation,
     )
 
 
@@ -948,7 +1099,7 @@ def call_tool_endpoint(
     if not city:
         raise HTTPException(status_code=422, detail="查询天气必须提供 city 参数，不能默认地点")
     try:
-        result = call_tool(name, params, timeout=8.0)
+        result = call_tool(name, params, timeout=config.tool_timeout())
     except NotImplementedError as exc:
         raise HTTPException(status_code=501, detail=f"{name} 工具尚未实现") from exc
     except ValueError as exc:
@@ -991,8 +1142,39 @@ def stats() -> StatsResponse:
         chunks=len(state["chunks"]),
         built_at=meta.get("built_at"),
         llm=llm is not None,
-        model=os.environ.get("LLM_MODEL", "deepseek-chat") if llm is not None else None,
+        model=config.llm_model() if llm is not None else None,
         avg_latency_ms=int(sum(recent) / len(recent)) if recent else None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 评测汇总
+# ---------------------------------------------------------------------------
+@app.get(
+    "/api/eval/summary",
+    response_model=EvalSummaryResponse,
+    summary="评测汇总",
+)
+def eval_summary() -> EvalSummaryResponse:
+    """读取 `eval/results/summary.json`；不存在时返回 available=False。"""
+    path = config.eval_summary_path()
+    if not path.is_absolute():
+        path = ROOT / path
+    if not path.exists():
+        return EvalSummaryResponse(available=False)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _log_event(logging.WARNING, "eval_summary_unreadable", path=str(path))
+        return EvalSummaryResponse(available=False)
+    return EvalSummaryResponse(
+        available=True,
+        generated_at=data.get("generated_at"),
+        total_questions=int(data.get("total_questions", 0)),
+        run_meta=data.get("run_meta", {}),
+        compare_rag=[EvalModeMetric(**item) for item in data.get("compare_rag", [])],
+        compare_recall=[EvalModeMetric(**item) for item in data.get("compare_recall", [])],
+        ablation=[EvalModeMetric(**item) for item in data.get("ablation", [])],
     )
 
 
@@ -1273,7 +1455,7 @@ def delete_notice(notice_id: str) -> NoticeDeleteResponse:
 )
 def admin_login(req: LoginRequest) -> LoginResponse:
     """用管理端口令换取访问令牌。"""
-    password = os.environ.get("ADMIN_PASSWORD", "").strip()
+    password = config.admin_password()
     if not password:
         raise HTTPException(status_code=503, detail="未配置 ADMIN_PASSWORD")
     if not secrets.compare_digest(req.password, password):
@@ -1295,3 +1477,10 @@ def admin_logout(
     with _TOKEN_LOCK:
         _TOKENS.pop(x_admin_token or "", None)
     return LogoutResponse()
+
+
+if __name__ == "__main__":
+    # 读取 .env 的 API_HOST / API_PORT，等价于 uvicorn 命令行启动
+    import uvicorn
+
+    uvicorn.run(app, host=config.api_host(), port=config.api_port())

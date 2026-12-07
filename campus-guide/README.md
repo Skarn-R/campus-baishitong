@@ -2,7 +2,7 @@
 
 基于 RAG 的校园智能向导 Agent，面向桂电南宁研究院师生。
 当前已实现**最小 RAG 闭环**：示例文档建库 → 本地哈希向量 + BM25 双路召回 → RRF → 词面重排 → 抽取式/DeepSeek 生成 → 引用校验 → 前端真实问答。
-办事向导、天气工具与反馈已接通；校历/电话/空教室工具与评测脚本仍属于后续范围。
+办事向导、天气工具、反馈与评测已接通；校历/电话/空教室工具仍属于后续范围。
 
 ## 当前状态
 
@@ -15,7 +15,7 @@
 - 左侧导航下方“最近通知”显示最新 3 条（置顶在前），点击打开详情弹窗，“全部通知”可按分类筛选；演示模式仍显示示例通知。
 - 对话为流式输出：先显示找到的出处，再逐字显示回答，结束后补上置信度与出处卡片。
 - 左侧提供“演示模式”开关：默认空态调用真实接口；开启后使用本地示例数据。
-- 建库命令行已实现；评测命令行仍为 TODO。
+- 建库命令行与评测命令行均已实现；评测看板读取 `/api/eval/summary`。
 
 ## 管理后台
 
@@ -100,6 +100,8 @@ copy ..\app\data\raw\*.txt data\raw\
 uvicorn agent.api:app --reload --port 8000
 ```
 
+也可以用 `python -m agent.api` 启动，此时监听地址取自 `.env` 的 `API_HOST` / `API_PORT`。
+
 - 接口文档：<http://127.0.0.1:8000/docs>
 - 健康检查：<http://127.0.0.1:8000/api/health>
 
@@ -118,7 +120,7 @@ streamlit run web/app.py
 
 - 默认关闭：页面显示空态，并调用真实 `/api/*`；知识库为空时返回拒答或空列表。
 - 打开左侧「演示模式」后：使用 `web/demo_data.py` 中的示例回答、事项、通知、文档与指标。
-- 演示模式会跳过管理员登录门禁，直接查看管理后台四个模块。
+- 演示模式会跳过管理员登录门禁，直接查看管理后台五个模块。
 - 演示数据只用于界面验收和答辩演示，不代表真实后端数据。
 
 ## 验证
@@ -133,7 +135,7 @@ python -m eval.run_eval --help
 
 - 测试全部通过；
 - 建库命令可直接执行（先放入 `data/raw/` 文件）；
-- 评测命令仍只显示帮助，执行时提示尚未实现。
+- 评测命令完成一次完整评测（约 10 分钟，取决于模型速度）。
 
 已验证（2026-12-06）：`compileall` 通过；18 个 pytest 通过；示例文档 3 篇 / 16 块建库成功（Chroma + BM25）；`/api/ask` 对有效问题返回 `high` 与 5 条出处，对“学校游泳馆几点开门”返回 `low` 与 0 条出处；管理员登录、异步上传、版本替代、切块预览与禁用流程实测通过；前后端启动后健康检查分别为 200 / ok。
 
@@ -167,6 +169,42 @@ settings = Settings(anonymized_telemetry=False)
 说明：`chroma --version` 显示的是 Chroma 自带服务端组件版本（1.4.4），与 Python 客户端版本 1.5.9 不同；嵌入式使用以 `chromadb.__version__` 为准。
 
 当前向量一路使用 `retrieval/embed.py` 的 `LocalHashEmbedder`：字符 bigram 经 CRC32 哈希到 512 维并做 L2 归一化，无需 Key；重排使用 `LocalOverlapReranker` 的词面重合打分。二者是可运行基线，不是语义模型，后续可替换为 bge 或云 API。
+
+## 评测
+
+评测集在 `data/eval/questions.csv`，当前 30 题（基于 3 篇示例文档，属基线评测）。
+脚本只通过 HTTP 调 `/api/ask`，不 import 业务模块。
+
+```bat
+REM 1. 启动后端（另开窗口）
+.venv\Scripts\python.exe -m uvicorn agent.api:app --host 127.0.0.1 --port 8000
+
+REM 2. 冒烟：只跑前 3 题、只跑完整系统
+.venv\Scripts\python.exe -m eval.run_eval --limit 3 --only-mode full
+
+REM 3. 正式跑：一次跑完全部对照与消融（约 20–30 分钟）
+.venv\Scripts\python.exe -m eval.run_eval --mode all
+
+REM 也可以分开跑
+.venv\Scripts\python.exe -m eval.run_eval --mode compare
+.venv\Scripts\python.exe -m eval.run_eval --mode ablation
+```
+
+脚本会检测“大模型失败降级为抽取式”的回答并自动重试（`--retries`，默认 2 次），
+重试后仍降级的条数会写进报告；若该数不为 0，说明本次指标偏低，建议检查网络或额度后重跑。
+
+输出：
+
+| 文件 | 内容 |
+|---|---|
+| `eval/results/per_question.csv` | 逐题明细：回答、覆盖率、出处是否命中、拒答、校验问题数、延迟 |
+| `eval/results/summary.json` | 各组汇总指标，供管理后台“评测看板”读取 |
+| `eval/results/run_meta.json` | 运行时间、后端地址、题库哈希、知识库规模、模型 |
+| `eval/report.md` | 自动生成的评测报告（方法、对照、消融、失败案例、结论） |
+
+`eval/results/` 已被 `.gitignore` 忽略；`eval/report.md` 会随仓库提交，便于评审查看。
+指标为纯规则判定：出处命中看引用 `doc_id`；答案正确看标准答案分词覆盖率 ≥ 0.6；
+拒答正确要求回答包含约定的拒答话术。30 题 × 多组约需 10 分钟，取决于模型速度。
 
 ## 目录
 

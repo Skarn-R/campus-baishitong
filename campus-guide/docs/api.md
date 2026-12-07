@@ -1,7 +1,8 @@
 # 校园百事通 · 接口契约
 
 已实现：`/api/search`、`/api/ask`、`/api/docs`、`/api/stats`、`/api/upload`、`/api/ingest`、
-管理员登录/登出/任务、文档切块预览与禁用、通知（公开列表 + 管理端增删改）。`/api/ask` 支持 SSE 流式。
+管理员登录/登出/任务、文档切块预览与禁用、通知（公开列表 + 管理端增删改）、
+办事向导、天气工具、反馈、评测汇总。`/api/ask` 支持 SSE 流式与评测用消融模式。
 `/api/tools/{name}`、`/api/feedback` 已实现（weather 接入 Open-Meteo；其他工具因数据源待确认仍返回 `501`）。
 请求与响应字段在此冻结；实现阶段不得擅自增删字段。
 
@@ -33,6 +34,7 @@
 |---|---|---|
 | `chunks[]` | array | 命中知识块 |
 | `chunks[].chunk_id` | string | 块唯一标识 |
+| `chunks[].doc_id` | string | 所属文档 ID |
 | `chunks[].text` | string | 块正文 |
 | `chunks[].doc_title` | string | 文档标题 |
 | `chunks[].section_path` | string | 标题路径 |
@@ -55,6 +57,7 @@
 | `session_id` | string | 否 | 多轮会话标识 |
 | `user` | object | 否 | `{role, college}` |
 | `stream` | bool | 否 | 是否流式返回；默认 false |
+| `ablation` | enum \| null | 否 | 评测用消融模式：`vector_only` / `bm25_only` / `no_rrf` / `no_rerank` / `no_cite` / `no_retrieval`；默认 null 即完整系统 |
 
 响应字段：
 
@@ -63,11 +66,13 @@
 | `msg_id` | string | 消息 ID |
 | `route` | enum | `qa` / `procedure` / `chitchat` / `invalid` |
 | `answer` | string | 回答正文，含 `[n]` |
-| `citations[]` | array | `{idx, chunk_id, doc_title, section_path, page, snippet, source_url}` |
+| `citations[]` | array | `{idx, chunk_id, doc_id, doc_title, section_path, page, snippet, source_url}` |
 | `checklist[]` | array | `{item, where, done}` |
 | `confidence` | object | `{level, score, reason}` |
 | `followups[]` | array | 追问建议 |
+| `problems[]` | array | 引用校验问题，`{sentence, reason}`；无问题时为空 |
 | `latency_ms` | int | 服务端耗时 |
+| `ablation` | string \| null | 本次请求的消融模式 |
 
 错误：`400`（query 为空）；正常返回 `200`。未配置 DeepSeek Key 时自动走抽取式回答；
 检索最高分低于 `REFUSE_SCORE`（默认 0.15）时返回拒答，`citations` 为空。
@@ -234,6 +239,15 @@
 | 文档被禁用 | 【文档失效】标题 | 禁用后不再用于回答 |
 
 通知数据存于 `data/notices.json`（不提交 Git）。
+
+## 22. `GET /api/eval/summary` · 横切·评测运维
+
+读取 `eval/results/summary.json`（由 `eval/run_eval.py` 生成）。文件不存在时仍返回 200，
+`available=false`。字段：`available`、`generated_at`、`total_questions`、`run_meta`、
+`compare_rag[]`、`compare_recall[]`、`ablation[]`；每组指标含 `mode`、`label`、
+`questions`、`answered`、`answer_questions`、`refuse_questions`、`cite_hit_rate`、
+`answer_correct_rate`、`refuse_correct_rate`、`citation_pass_rate`、`avg_latency_ms`、
+`p50_latency_ms`。没有对应题型的比率不作为结论（看板显示 `—`）。
 
 ## 内部模块契约
 

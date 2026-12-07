@@ -13,12 +13,33 @@ class SearchHit(TypedDict):
     """检索返回的单条知识块。"""
 
     chunk_id: str
+    doc_id: str
     text: str
     doc_title: str
     section_path: str
     page: int | None
     score: float
     source_url: str | None
+
+
+SEARCH_MODES = (None, "hybrid", "vector_only", "bm25_only", "no_rrf", "no_rerank")
+"""检索模式；None 与 hybrid 等价。"""
+
+
+def rrf_scores(
+    vector_hits: list[tuple[str, float]],
+    bm25_hits: list[tuple[str, float]],
+    k: int,
+) -> dict[str, float]:
+    """计算倒数排名融合分数。"""
+    if k <= 0:
+        raise ValueError("k 必须为正整数")
+    scores: dict[str, float] = {}
+    for rank, (chunk_id, _) in enumerate(vector_hits, 1):
+        scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0 / (k + rank)
+    for rank, (chunk_id, _) in enumerate(bm25_hits, 1):
+        scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0 / (k + rank)
+    return scores
 
 
 def rrf_fuse(
@@ -28,14 +49,9 @@ def rrf_fuse(
     top_n: int,
 ) -> list[str]:
     """按倒数排名融合两路召回结果。"""
-    if k <= 0 or top_n <= 0:
-        raise ValueError("k 与 top_n 必须为正整数")
-    scores: dict[str, float] = {}
-    for rank, (chunk_id, _) in enumerate(vector_hits, 1):
-        scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0 / (k + rank)
-    for rank, (chunk_id, _) in enumerate(bm25_hits, 1):
-        scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0 / (k + rank)
-    ranked = sorted(scores.items(), key=lambda item: -item[1])
+    if top_n <= 0:
+        raise ValueError("top_n 必须为正整数")
+    ranked = sorted(rrf_scores(vector_hits, bm25_hits, k).items(), key=lambda item: -item[1])
     return [chunk_id for chunk_id, _ in ranked[:top_n]]
 
 
@@ -49,6 +65,7 @@ class HybridRetriever:
         collection: Any,
         reranker: Reranker,
         recall_n: int = 20,
+        rrf_k: int = 60,
     ) -> None:
         """保存检索依赖并构建 BM25 索引。
 
@@ -58,12 +75,14 @@ class HybridRetriever:
             collection: Chroma 集合；为空时只用 BM25。
             reranker: 重排模型适配器。
             recall_n: 每路召回条数。
+            rrf_k: RRF 融合参数。
         """
         self.chunks = chunks
         self.embedder = embedder
         self.collection = collection
         self.reranker = reranker
         self.recall_n = recall_n
+        self.rrf_k = rrf_k
         self.index_by_id = {chunk["chunk_id"]: index for index, chunk in enumerate(chunks)}
         self.corpus_tokens = [tokenize(chunk.get("text", "")) for chunk in chunks]
         self.bm25 = None
@@ -138,31 +157,75 @@ class HybridRetriever:
             hits.append((chunk_id, 1.0 / (1.0 + float(distance))))
         return hits
 
+    def _candidates_by_mode(
+        self,
+        vector_hits: list[tuple[str, float]],
+        bm25_hits: list[tuple[str, float]],
+        mode: str | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """按检索模式确定候选块顺序。"""
+        ids: list[str]
+        if mode == "bm25_only":
+            ids = [chunk_id for chunk_id, _ in bm25_hits][:limit]
+        elif mode == "vector_only":
+            ids = [chunk_id for chunk_id, _ in vector_hits][:limit]
+        elif mode == "no_rrf":
+            # 关闭 RRF：先按向量顺序，再补 BM25 独有的命中
+            ids = [chunk_id for chunk_id, _ in vector_hits]
+            seen = set(ids)
+            for chunk_id, _ in bm25_hits:
+                if chunk_id not in seen:
+                    ids.append(chunk_id)
+                    seen.add(chunk_id)
+            ids = ids[:limit]
+        else:
+            ids = rrf_fuse(vector_hits, bm25_hits, k=self.rrf_k, top_n=limit)
+        return [self.chunks[self.index_by_id[chunk_id]] for chunk_id in ids if chunk_id in self.index_by_id]
+
     def search(
         self,
         query: str,
         top_k: int,
         filters: dict[str, Any] | None = None,
+        mode: str | None = None,
     ) -> list[SearchHit]:
-        """执行双路召回、RRF 融合与重排。"""
+        """执行召回与排序。
+
+        Args:
+            query: 用户问题。
+            top_k: 返回条数。
+            filters: 部门、人群过滤。
+            mode: 检索模式，取值见 SEARCH_MODES。None 与 hybrid 等价；
+                vector_only/bm25_only 只走单路召回，no_rrf 不做融合，
+                no_rerank 保留融合顺序、不按重排结果重排。
+
+        Returns:
+            命中知识块；`score` 始终为重排相关性分数，用于拒答阈值与展示，
+            但只有默认模式下该分数参与排序。
+        """
+        if mode not in SEARCH_MODES:
+            raise ValueError(f"不支持的检索模式：{mode}")
         if not self.chunks or top_k <= 0:
             return []
-        vector_hits = self._vector_recall(query, filters)
-        bm25_hits = self._bm25_recall(query, filters)
-        fused = rrf_fuse(vector_hits, bm25_hits, k=60, top_n=max(top_k * 4, self.recall_n))
-        candidates = [self.chunks[self.index_by_id[chunk_id]] for chunk_id in fused]
+        vector_hits = [] if mode == "bm25_only" else self._vector_recall(query, filters)
+        bm25_hits = [] if mode == "vector_only" else self._bm25_recall(query, filters)
+        candidates = self._candidates_by_mode(
+            vector_hits, bm25_hits, mode, limit=max(top_k * 4, self.recall_n)
+        )
         if not candidates:
             return []
-        rerank_scores = self.reranker.score(query, [candidate.get("text", "") for candidate in candidates])
-        ranked = sorted(
-            zip(candidates, rerank_scores),
-            key=lambda item: -item[1],
-        )[:top_k]
+        relevance = self.reranker.score(query, [candidate.get("text", "") for candidate in candidates])
+        if mode in (None, "hybrid"):
+            scored = sorted(zip(candidates, relevance), key=lambda item: -item[1])
+        else:
+            scored = list(zip(candidates, relevance))
         hits: list[SearchHit] = []
-        for chunk, score in ranked:
+        for chunk, score in scored[:top_k]:
             hits.append(
                 {
                     "chunk_id": chunk["chunk_id"],
+                    "doc_id": chunk.get("doc_id", ""),
                     "text": chunk.get("text", ""),
                     "doc_title": chunk.get("doc_title", ""),
                     "section_path": chunk.get("section_path", ""),

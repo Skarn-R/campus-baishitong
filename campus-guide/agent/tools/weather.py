@@ -2,26 +2,33 @@
 """天气工具：Open-Meteo 城市当天预报（免 API Key）。"""
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import httpx
 
+import config
 from agent.tools import ToolResult
 
+logger = logging.getLogger("campus_guide")
 GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 WEATHER_CODES = {0: "晴朗", 1: "大致晴朗", 2: "局部多云", 3: "阴天", 45: "有雾", 48: "冻雾", 51: "毛毛雨", 53: "中等毛毛雨", 55: "强毛毛雨", 61: "小雨", 63: "中雨", 65: "大雨", 71: "小雪", 73: "中雪", 75: "大雪", 80: "阵雨", 81: "中等阵雨", 82: "强阵雨", 95: "雷暴", 96: "雷暴伴小冰雹", 99: "雷暴伴大冰雹"}
 
 
 def _unavailable(city: str, reason: str) -> ToolResult:
+    logger.warning(
+        '{"event": "tool_degraded", "tool": "weather", "reason": "%s"}', reason
+    )
     return {"name": "weather", "data": {"available": False, "city": city, "reason": reason}, "summary": f"暂时无法查询{city}的天气（{reason}），请稍后重试或查看官方天气服务。"}
 
 
-def get_weather(city: str, timeout: float = 8.0) -> ToolResult:
+def get_weather(city: str, timeout: float | None = None) -> ToolResult:
     """查询指定城市当天的日预报和逐小时天气，使用城市本地时区。"""
     city = city.strip()
     if not city:
         raise ValueError("city 不能为空，不能猜测查询地点")
+    timeout = timeout or config.tool_timeout()
     timeout_config = httpx.Timeout(timeout, connect=min(3.0, timeout))
     try:
         with httpx.Client(timeout=timeout_config) as client:

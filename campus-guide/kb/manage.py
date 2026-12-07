@@ -11,17 +11,33 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import config
 from kb import notices
 from kb.clean import clean_pages
 from kb.chunk import build_doc_id, chunk_document
 from kb.parse import parse_document
 
-DATA_DIR = Path(__file__).resolve().parents[1] / "data"
-RAW_DIR = DATA_DIR / "raw"
-PARSED_DIR = DATA_DIR / "parsed"
-CHUNKS_PATH = DATA_DIR / "chunks.jsonl"
+ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = ROOT / "data"
 DOCS_PATH = DATA_DIR / "docs.json"
 _LOCK = threading.RLock()
+
+
+def _resolve(path: Path) -> Path:
+    """配置里的相对路径按项目根目录解析。"""
+    return path if path.is_absolute() else ROOT / path
+
+
+def raw_dir() -> Path:
+    return _resolve(config.raw_dir())
+
+
+def parsed_dir() -> Path:
+    return _resolve(config.parsed_dir())
+
+
+def chunks_path() -> Path:
+    return _resolve(config.chunks_path())
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -42,10 +58,11 @@ def save_docs(meta: dict[str, Any]) -> None:
 
 
 def load_chunks() -> list[dict[str, Any]]:
-    if not CHUNKS_PATH.exists():
+    path = chunks_path()
+    if not path.exists():
         return []
     chunks: list[dict[str, Any]] = []
-    for line in CHUNKS_PATH.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if line:
             chunks.append(json.loads(line))
@@ -54,7 +71,7 @@ def load_chunks() -> list[dict[str, Any]]:
 
 def save_chunks(chunks: list[dict[str, Any]]) -> None:
     _atomic_write_text(
-        CHUNKS_PATH,
+        chunks_path(),
         "\n".join(json.dumps(chunk, ensure_ascii=False) for chunk in chunks) + ("\n" if chunks else ""),
     )
 
@@ -84,24 +101,26 @@ def _normalize_audience(value: Any) -> list[str]:
 
 def save_upload(original_name: str, data: bytes) -> Path:
     """保存上传文件，避免同名覆盖。"""
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    target_dir = raw_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r'[\\/:*?"<>|]', "_", Path(original_name).name) or "upload.bin"
-    target = RAW_DIR / safe_name
+    target = target_dir / safe_name
     if target.exists():
-        target = RAW_DIR / f"{target.stem}-{int(time.time())}{target.suffix}"
+        target = target_dir / f"{target.stem}-{int(time.time())}{target.suffix}"
     target.write_bytes(data)
     return target
 
 
 def _write_parsed(doc_id: str, pages: list[dict[str, Any]]) -> None:
-    PARSED_DIR.mkdir(parents=True, exist_ok=True)
+    parsed_output = parsed_dir()
+    parsed_output.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
     for page in pages:
         page_no = page.get("page")
         marker = f"--- 第 {page_no} 页 ---" if page_no is not None else "--- 正文 ---"
         lines.append(marker)
         lines.append(page.get("text", ""))
-    _atomic_write_text(PARSED_DIR / f"{doc_id}.txt", "\n\n".join(lines))
+    _atomic_write_text(parsed_output / f"{doc_id}.txt", "\n\n".join(lines))
 
 
 def _collection() -> Any:

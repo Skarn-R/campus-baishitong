@@ -1,0 +1,126 @@
+# -*- coding: utf-8 -*-
+"""集中配置：加载 `.env` 并按需读取环境变量。
+
+所有读取函数都在调用时读 `os.environ`，因此测试里的 monkeypatch 可以生效；
+`.env` 只在模块导入时加载一次，不覆盖已经存在的环境变量。
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / ".env")
+
+
+def _get(key: str, default: str = "") -> str:
+    return os.environ.get(key, default).strip()
+
+
+def _int(key: str, default: int) -> int:
+    raw = _get(key)
+    return int(raw) if raw.isdigit() else default
+
+
+def _float(key: str, default: float) -> float:
+    raw = _get(key)
+    try:
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
+# ---- 大模型 ----
+def deepseek_api_key() -> str:
+    return _get("DEEPSEEK_API_KEY")
+
+
+def deepseek_base_url() -> str:
+    return _get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
+
+
+def llm_model() -> str:
+    return _get("LLM_MODEL", "deepseek-chat")
+
+
+def llm_temperature() -> float:
+    return _float("LLM_TEMPERATURE", 0.2)
+
+
+# ---- 检索 ----
+def vector_store_dir() -> Path:
+    return Path(_get("VECTOR_STORE_DIR", "data/chroma"))
+
+
+def recall_n() -> int:
+    return max(1, _int("RECALL_N", 20))
+
+
+def top_k() -> int:
+    return max(1, _int("TOP_K", 5))
+
+
+def rrf_k() -> int:
+    return max(1, _int("RRF_K", 60))
+
+
+def refuse_score() -> float:
+    return _float("REFUSE_SCORE", 0.15)
+
+
+# ---- 接口 ----
+def api_host() -> str:
+    return _get("API_HOST", "127.0.0.1")
+
+
+def api_port() -> int:
+    return _int("API_PORT", 8000)
+
+
+def api_base_url() -> str:
+    return _get("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+
+
+# ---- 管理端 ----
+def admin_password() -> str:
+    return _get("ADMIN_PASSWORD")
+
+
+def admin_token_ttl_seconds() -> int:
+    return max(60, _int("ADMIN_TOKEN_TTL_SECONDS", 28800))
+
+
+# ---- 路径 ----
+def _path(key: str, default: str) -> Path:
+    return Path(_get(key, default) or default)
+
+
+def raw_dir() -> Path:
+    return _path("RAW_DIR", "data/raw")
+
+
+def parsed_dir() -> Path:
+    return _path("PARSED_DIR", "data/parsed")
+
+
+def chunks_path() -> Path:
+    return _path("CHUNKS_PATH", "data/chunks.jsonl")
+
+
+def eval_path() -> Path:
+    return _path("EVAL_PATH", "data/eval/questions.csv")
+
+
+def eval_summary_path() -> Path:
+    return Path(_get("EVAL_SUMMARY_PATH", "eval/results/summary.json"))
+
+
+# ---- 运行时 ----
+def log_level() -> str:
+    return _get("LOG_LEVEL", "INFO").upper()
+
+
+def tool_timeout() -> float:
+    return _float("TOOL_TIMEOUT", 8.0)

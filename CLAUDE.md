@@ -130,6 +130,7 @@ kb/parse.py · kb/clean.py · kb/chunk.py
 关键约定：
 
 - `agent/api.py` 是接口契约的唯一来源，Pydantic 请求/响应模型与路由都在这里；改动字段必须同步 `docs/api.md`。
+- `campus-guide/config.py` 是配置的唯一入口：导入时加载 `.env`，读取函数在调用时读 `os.environ`（便于测试 monkeypatch）。`TOP_K`、`RECALL_N`、`RRF_K`、`REFUSE_SCORE`、`LLM_TEMPERATURE`、路径与日志级别都从这里取，不要在各模块直接 `os.environ.get`。
 - 10 个基础接口 + 5 个管理接口：search/ask/docs/stats/upload/ingest/admin login/logout/tasks/task detail/docs chunks/disable 已实现；`/api/tools/{name}` 与 `/api/feedback` 仍返回 501。
 - `kb/chunk.py` 定义 13 字段 `ChunkMetadata`，是知识库、检索、引用、评测共用的数据结构。
 - `retrieval/store.py` 是 Chroma 的唯一入口：加载 `campus-guide/.env`、创建 `PersistentClient`、关闭匿名遥测，默认目录 `data/chroma`。Chroma 为嵌入式使用，不需要单独启动服务。
@@ -142,6 +143,9 @@ kb/parse.py · kb/clean.py · kb/chunk.py
 - 工具与反馈：`GET /api/tools/weather?city=...` 用 Open-Meteo 当天预报，网络错误结构化降级；城市必填、不默认为校区。calendar/contact/classroom 数据源未确认，仍 501。`/api/feedback` 写入 `data/feedback.jsonl`（忽略），同 msg_id 覆盖最新，不采集身份/IP。
 - 通知：`kb/notices.py` 存 `data/notices.json`（已忽略）；`kb/manage.py` 在入库/替代/禁用时调用 `add_auto_notice`；接口 `GET /api/notices`（公开）与 `/api/admin/notices`（增删改，需令牌）。
 - 一次 `/api/ask` 的目标链路：意图路由（qa/procedure/chitchat/invalid）→ 检索 → 生成 → 逐句引用校验 → 三档置信度/拒答 → 结构化回答卡片。
+- 评测用消融：`/api/ask` 可选 `ablation`（vector_only / bm25_only / no_rrf / no_rerank / no_cite / no_retrieval），默认 null 行为不变；检索模式在 `retrieval/hybrid.py` 的 `SEARCH_MODES`，`score` 始终是重排分数（用于拒答阈值），但只有默认模式用它排序。
+- 日志：`agent/api.py` 的中间件输出结构化访问日志（方法/路径/状态码/耗时/请求 ID，不含问题原文与 IP）；检索不足、模型失败、天气降级各写 warn。日志只到控制台。
+- 评测：`data/eval/questions.csv`（30 题基线，列为 question_id/question/answer/source_doc_id/source_page/question_type/allow_refuse/difficulty/matter_id）；`eval/run_eval.py` 只走 HTTP，支持 `--mode compare|ablation`、`--limit`、`--only-mode`；产物在 `eval/results/`（忽略），并自动生成 `eval/report.md`。`GET /api/eval/summary` 读取 `eval/results/summary.json`，缺失时 `available=false`。
 - 数据流：`data/raw` → 解析（保留页码）→ 清洗 → 切块（400—600 字、重叠 80 字）→ Chroma + BM25 → 检索 → 编排。
 
 ### app/（旧版 MVP）

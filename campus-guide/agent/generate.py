@@ -2,11 +2,15 @@
 """答案生成：材料约束 + 抽取式兜底。"""
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 from typing import Literal, TypedDict
 
+import config
 from agent.llm import ChatMessage, LLMClient
+
+logger = logging.getLogger("campus_guide")
 from retrieval.hybrid import SearchHit
 from retrieval.text import split_sentences, tokenize
 
@@ -119,13 +123,30 @@ class AnswerGenerator:
             },
         ]
 
-    def stream(self, query: str, chunks: list[SearchHit]) -> "StreamedAnswer":
-        """流式生成回答；迭代得到文本片段，迭代结束后读取 result。"""
-        return StreamedAnswer(self, query, chunks)
+    def _direct_messages(self, query: str) -> list[ChatMessage]:
+        """无语料直答的提示词，仅用于评测中的“无检索直答”对照组。"""
+        return [
+            {
+                "role": "system",
+                "content": "你是一个通用助手。请直接回答用户问题，不要引用材料编号，也不要提及材料。",
+            },
+            {"role": "user", "content": query},
+        ]
 
-    def generate(self, query: str, chunks: list[SearchHit]) -> GenerationResult:
+    def stream(self, query: str, chunks: list[SearchHit], allow_empty: bool = False) -> "StreamedAnswer":
+        """流式生成回答；迭代得到文本片段，迭代结束后读取 result。
+
+        Args:
+            query: 用户问题。
+            chunks: 检索到的材料。
+            allow_empty: 为 True 时即使没有材料也让模型直接作答，
+                仅用于评测中的“无检索直答”对照组。
+        """
+        return StreamedAnswer(self, query, chunks, allow_empty=allow_empty)
+
+    def generate(self, query: str, chunks: list[SearchHit], allow_empty: bool = False) -> GenerationResult:
         """只依据给定材料生成回答（一次性返回）。"""
-        streamed = self.stream(query, chunks)
+        streamed = self.stream(query, chunks, allow_empty=allow_empty)
         for _ in streamed:
             pass
         return streamed.result
@@ -144,16 +165,23 @@ class StreamedAnswer:
     走抽取式兜底时沿用抽取式给出的置信度。
     """
 
-    def __init__(self, generator: AnswerGenerator, query: str, chunks: list[SearchHit]) -> None:
+    def __init__(
+        self,
+        generator: AnswerGenerator,
+        query: str,
+        chunks: list[SearchHit],
+        allow_empty: bool = False,
+    ) -> None:
         self._generator = generator
         self._query = query
         self._chunks = chunks
+        self._allow_empty = allow_empty
         self.result: GenerationResult = {"answer": "", "used": [], "confidence": "low"}
         self.from_llm = False
 
     def __iter__(self):  # noqa: D105
         generator = self._generator
-        if not self._query.strip() or not self._chunks:
+        if not self._query.strip() or (not self._chunks and not self._allow_empty):
             self.result = {
                 "answer": "这个我暂时没查到相关规定。建议直接咨询相关部门。",
                 "used": [],
@@ -164,13 +192,22 @@ class StreamedAnswer:
         parts: list[str] = []
         if generator.llm is not None:
             try:
+                messages = (
+                    generator._messages(self._query, self._chunks)
+                    if self._chunks
+                    else generator._direct_messages(self._query)
+                )
                 for piece in generator.llm.chat_stream(
-                    generator._messages(self._query, self._chunks), temperature=0.2
+                    messages, temperature=config.llm_temperature()
                 ):
                     parts.append(piece)
                     yield piece
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    '{"event": "llm_failed_fallback", "fallback": "extractive", "error": "%s", "detail": "%s"}',
+                    type(exc).__name__,
+                    str(exc).replace('"', "'")[:200],
+                )
             answer = "".join(parts).strip()
             if answer:
                 self.from_llm = True

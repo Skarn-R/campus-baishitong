@@ -20,9 +20,10 @@ class RetrievalService:
         query: str,
         top_k: int,
         filters: dict[str, Any] | None = None,
+        mode: str | None = None,
     ) -> list[SearchHit]:
-        """检索与问题相关的知识块。"""
-        return self.retriever.search(query, top_k=top_k, filters=filters)
+        """检索与问题相关的知识块；mode 见 retrieval.hybrid.SEARCH_MODES。"""
+        return self.retriever.search(query, top_k=top_k, filters=filters, mode=mode)
 
     def verify(
         self,

@@ -2,16 +2,13 @@
 """Chroma 客户端与集合工厂。"""
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
 import chromadb
 from chromadb.config import Settings
-from dotenv import load_dotenv
 
-_ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
-load_dotenv(_ENV_PATH)
+import config
 
 DEFAULT_VECTOR_STORE_DIR = Path("data/chroma")
 
@@ -22,7 +19,7 @@ def create_chroma_client(
     """创建 Chroma 持久化客户端。"""
     path = Path(
         vector_store_dir
-        or os.environ.get("VECTOR_STORE_DIR")
+        or config.vector_store_dir()
         or DEFAULT_VECTOR_STORE_DIR
     )
     try:

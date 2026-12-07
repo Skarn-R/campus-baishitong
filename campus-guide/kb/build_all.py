@@ -2,6 +2,8 @@
 """知识层：一键建库入口。"""
 from __future__ import annotations
 
+import config
+
 import argparse
 import json
 import os
@@ -191,9 +193,9 @@ def build_knowledge_base(
 def main(argv: list[str] | None = None) -> int:
     """命令行入口。"""
     parser = argparse.ArgumentParser(description="校园百事通：一键构建知识库")
-    parser.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
-    parser.add_argument("--parsed-dir", type=Path, default=Path("data/parsed"))
-    parser.add_argument("--chunks-path", type=Path, default=Path("data/chunks.jsonl"))
+    parser.add_argument("--raw-dir", type=Path, default=config.raw_dir())
+    parser.add_argument("--parsed-dir", type=Path, default=config.parsed_dir())
+    parser.add_argument("--chunks-path", type=Path, default=config.chunks_path())
     parser.add_argument("--mode", choices=("full", "incremental"), default="full")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
