@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from kb import notices
 from kb.clean import clean_pages
 from kb.chunk import build_doc_id, chunk_document
 from kb.parse import parse_document
@@ -241,6 +242,7 @@ def ingest_document(path: Path, meta: dict[str, Any]) -> dict[str, Any]:
         _write_parsed(doc_id, pages)
         _delete_vectors([doc_id] + superseded)
         _add_vectors(chunks)
+        notices.add_auto_notice("版本更新" if superseded else "新文档发布", doc_info)
         return {"doc": doc_info, "chunks": len(chunks), "superseded": superseded}
 
 
@@ -263,6 +265,7 @@ def disable_document(doc_id: str) -> dict[str, Any]:
         save_chunks(chunks)
         save_docs(docs_meta)
         _delete_vectors([doc_id])
+        notices.add_auto_notice("文档失效", target)
         return target
 
 

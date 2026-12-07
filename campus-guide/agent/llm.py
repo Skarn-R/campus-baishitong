@@ -2,8 +2,10 @@
 """大模型客户端适配器。"""
 from __future__ import annotations
 
+import json
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -30,6 +32,10 @@ class LLMClient(ABC):
         """发送对话并返回模型文本。"""
         raise NotImplementedError
 
+    def chat_stream(self, messages: list[ChatMessage], temperature: float) -> Iterator[str]:
+        """流式返回模型文本片段；默认退化为一次性返回。"""
+        yield self.chat(messages, temperature)
+
 
 class DeepSeekClient(LLMClient):
     """DeepSeek OpenAI 兼容接口实现。"""
@@ -48,6 +54,41 @@ class DeepSeekClient(LLMClient):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
+
+    def chat_stream(self, messages: list[ChatMessage], temperature: float) -> Iterator[str]:
+        """以 SSE 方式调用 DeepSeek，逐段产出文本。"""
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        try:
+            with httpx.Client(timeout=httpx.Timeout(self.timeout, connect=10.0)) as client:
+                with client.stream(
+                    "POST",
+                    f"{self.base_url}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                ) as response:
+                    response.raise_for_status()
+                    for line in response.iter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        body = line[5:].strip()
+                        if body == "[DONE]":
+                            break
+                        try:
+                            delta = json.loads(body)["choices"][0]["delta"].get("content")
+                        except (ValueError, KeyError, IndexError):
+                            continue
+                        if delta:
+                            yield delta
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"DeepSeek 流式调用失败：{exc}") from exc
 
     def chat(self, messages: list[ChatMessage], temperature: float) -> str:
         """发送对话并返回模型文本。"""

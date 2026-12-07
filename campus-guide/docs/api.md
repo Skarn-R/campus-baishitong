@@ -1,7 +1,7 @@
 # 校园百事通 · 接口契约
 
 已实现：`/api/search`、`/api/ask`、`/api/docs`、`/api/stats`、`/api/upload`、`/api/ingest`、
-管理员登录/登出/任务、文档切块预览与禁用。
+管理员登录/登出/任务、文档切块预览与禁用、通知（公开列表 + 管理端增删改）。`/api/ask` 支持 SSE 流式。
 `/api/tools/{name}`、`/api/feedback` 仍返回 `501`。
 请求与响应字段在此冻结；实现阶段不得擅自增删字段。
 
@@ -71,6 +71,23 @@
 
 错误：`400`（query 为空）；正常返回 `200`。未配置 DeepSeek Key 时自动走抽取式回答；
 检索最高分低于 `REFUSE_SCORE`（默认 0.15）时返回拒答，`citations` 为空。
+
+置信度由后端按引用校验计算，不再由模型自评：模型回答没有 `[n]` 或含“没查到”为 `low`；
+无校验问题为 `high`；问题句不超过一半为 `medium`；否则 `low`。抽取式回答沿用抽取式给出的档位。
+
+### 流式（`stream: true`）
+
+响应 `Content-Type: text/event-stream`，事件按顺序为：
+
+| 事件 | data | 说明 |
+|---|---|---|
+| `meta` | `{msg_id, route}` | 路由结果 |
+| `citations` | `Citation[]` | 检索到的出处，先于正文发送；拒答/闲聊/非法问题不发送 |
+| `delta` | `{text}` | 回答片段，可多次；全部拼接等于 `final.answer` |
+| `final` | 与 `stream=false` 的完整响应相同 | 含置信度与引用校验后的结果 |
+| `error` | `{detail}` | 生成过程出错，之后不再有 `final` |
+
+`stream=false`（默认）行为不变，评测脚本继续使用。
 
 ## 3. `GET /api/tools/{name}` · 工具层
 
@@ -171,6 +188,46 @@
 
 把文档标记为“已失效”，从检索中排除，不物理删除原文。
 响应：`{ok, doc_id}`。错误：`401`、`404`、`503`。
+
+## 16. `GET /api/notices` · 通知（对外）
+
+查询参数：`category`（教务/后勤/财务/学工/其他，可选）、`limit`（默认 20，最大 100）。
+只返回“上线”且未过期的通知，置顶在前，其次按发布时间从新到旧。
+
+响应：`{notices[]}`，每条含 `notice_id`、`title`、`content`、`dept`、`category`、`pinned`、
+`publish_at`、`expires_at`、`doc_id`、`doc_title`、`link`、`source`（手动/自动）、`state`。
+
+## 17. `GET /api/admin/notices` · 通知（管理）
+
+返回全部通知，含“已下线”“已过期”（`state` 区分）。错误：`401`、`503`。
+
+## 18. `POST /api/admin/notices` · 通知（管理）
+
+请求：`{title, content, dept?, category?, pinned?, expires_at?, doc_id?, link?}`。
+`title` 必填且 60 字内，`content` 必填，`category` 须为 教务/后勤/财务/学工/其他（默认其他），
+`expires_at` 为 `YYYY-MM-DD`，`doc_id` 必须存在于知识库。响应：`NoticeInfo`。
+错误：`400`、`401`、`503`。
+
+## 19. `PUT /api/admin/notices/{notice_id}` · 通知（管理）
+
+只传需要修改的字段，另可传 `status: "上线" | "已下线"` 上下线。`expires_at` 传空字符串表示清除截止日期。
+错误：`400`、`401`、`404`、`503`。
+
+## 20. `DELETE /api/admin/notices/{notice_id}` · 通知（管理）
+
+响应：`{ok, notice_id}`。错误：`401`、`404`、`503`。
+
+### 自动通知
+
+文档变动时由 `kb/manage.py` 自动生成通知（`source` 为“自动”，分类按发布部门推测，推测不到为“其他”）：
+
+| 事件 | 通知标题 | 说明 |
+|---|---|---|
+| 入库完成 | 【新文档发布】标题 | 新文档生效 |
+| 旧版被替代 | 【版本更新】标题 | 替代时只发这一条，不再同时发“新文档发布” |
+| 文档被禁用 | 【文档失效】标题 | 禁用后不再用于回答 |
+
+通知数据存于 `data/notices.json`（不提交 Git）。
 
 ## 内部模块契约
 

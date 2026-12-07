@@ -2,12 +2,11 @@
 """答案生成：材料约束 + 抽取式兜底。"""
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from agent.llm import LLMClient
+from agent.llm import ChatMessage, LLMClient
 from retrieval.hybrid import SearchHit
 from retrieval.text import split_sentences, tokenize
 
@@ -21,8 +20,7 @@ _DEFAULT_PROMPT = """你是“校园百事通”，桂电南宁研究院的校�
 4. 材料之间冲突时，采用更新（生效日期更晚）的那份，并说明“以新版为准”。
 5. 全文控制在 200 字以内；步骤类可以用 1. 2. 3. 罗列。
 
-【输出格式】只输出 JSON：
-{"answer": "回答正文，含 [n] 标注", "used": [1,2], "confidence": "high|medium|low"}
+【输出格式】直接输出回答正文，不要输出 JSON 或任何解释，正文里用 [n] 标注来源编号。
 """
 
 
@@ -112,40 +110,76 @@ class AnswerGenerator:
             "confidence": confidence,
         }
 
+    def _messages(self, query: str, chunks: list[SearchHit]) -> list[ChatMessage]:
+        return [
+            {"role": "system", "content": self.system_prompt},
+            {
+                "role": "user",
+                "content": f"【材料】\n{self._materials(chunks)}\n\n【用户问题】\n{query}\n\n请直接输出回答正文。",
+            },
+        ]
+
+    def stream(self, query: str, chunks: list[SearchHit]) -> "StreamedAnswer":
+        """流式生成回答；迭代得到文本片段，迭代结束后读取 result。"""
+        return StreamedAnswer(self, query, chunks)
+
     def generate(self, query: str, chunks: list[SearchHit]) -> GenerationResult:
-        """只依据给定材料生成回答。"""
-        if not query.strip() or not chunks:
-            return {
+        """只依据给定材料生成回答（一次性返回）。"""
+        streamed = self.stream(query, chunks)
+        for _ in streamed:
+            pass
+        return streamed.result
+
+
+def cited_indices(answer: str) -> list[int]:
+    """提取回答里出现过的 [n] 编号。"""
+    return sorted({int(value) for value in re.findall(r"\[(\d+)\]", answer)})
+
+
+class StreamedAnswer:
+    """一次流式生成：可迭代得到文本片段，结束后 result 为完整结果。
+
+    模型只输出纯文本，置信度不由模型给出：
+    走模型时 confidence 为 None，由调用方按引用校验结果计算；
+    走抽取式兜底时沿用抽取式给出的置信度。
+    """
+
+    def __init__(self, generator: AnswerGenerator, query: str, chunks: list[SearchHit]) -> None:
+        self._generator = generator
+        self._query = query
+        self._chunks = chunks
+        self.result: GenerationResult = {"answer": "", "used": [], "confidence": "low"}
+        self.from_llm = False
+
+    def __iter__(self):  # noqa: D105
+        generator = self._generator
+        if not self._query.strip() or not self._chunks:
+            self.result = {
                 "answer": "这个我暂时没查到相关规定。建议直接咨询相关部门。",
                 "used": [],
                 "confidence": "low",
             }
-        if self.llm is not None:
+            yield self.result["answer"]
+            return
+        parts: list[str] = []
+        if generator.llm is not None:
             try:
-                raw = self.llm.chat(
-                    [
-                        {"role": "system", "content": self.system_prompt},
-                        {
-                            "role": "user",
-                            "content": f"【材料】\n{self._materials(chunks)}\n\n【用户问题】\n{query}\n\n请只输出 JSON。",
-                        },
-                    ],
-                    temperature=0.2,
-                )
-                match = re.search(r"\{.*\}", raw, re.S)
-                if match:
-                    data = json.loads(match.group())
-                    answer = str(data.get("answer", "")).strip()
-                    used = [int(value) for value in data.get("used", []) if str(value).isdigit()]
-                    confidence = data.get("confidence", "medium")
-                    if confidence not in ("high", "medium", "low"):
-                        confidence = "medium"
-                    if answer:
-                        return {
-                            "answer": answer,
-                            "used": used or [1],
-                            "confidence": confidence,  # type: ignore[typeddict-item]
-                        }
+                for piece in generator.llm.chat_stream(
+                    generator._messages(self._query, self._chunks), temperature=0.2
+                ):
+                    parts.append(piece)
+                    yield piece
             except Exception:  # noqa: BLE001
                 pass
-        return self._extractive(query, chunks)
+            answer = "".join(parts).strip()
+            if answer:
+                self.from_llm = True
+                self.result = {
+                    "answer": answer,
+                    "used": cited_indices(answer) or [1],
+                    "confidence": "medium",
+                }
+                return
+        fallback = generator._extractive(self._query, self._chunks)
+        self.result = fallback
+        yield fallback["answer"]

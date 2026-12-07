@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 import html
+import json
 import os
 import platform
 import sys
+from collections.abc import Iterator
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +38,8 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 API_BASE_URL = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 PAGES = ("对话", "办事向导", "管理后台")
-ADMIN_PAGES = ("概览", "知识库管理", "入库任务", "评测看板")
+ADMIN_PAGES = ("概览", "知识库管理", "通知管理", "入库任务", "评测看板")
+NOTICE_CATEGORIES = ["教务", "后勤", "财务", "学工", "其他"]
 
 CSS = """
 <style>
@@ -133,8 +137,16 @@ def api_request(method: str, path: str, admin: bool = False, **kwargs: Any) -> t
         headers["X-Admin-Token"] = token
     if headers:
         kwargs["headers"] = headers
+    # 问答要等大模型返回（后端最长 60 秒后降级为抽取式），上传/重建索引也较慢，
+    # 其余接口 5 秒内应当返回。
+    if path == "/api/ask":
+        timeout = 90.0
+    elif path in ("/api/upload", "/api/ingest"):
+        timeout = 60.0
+    else:
+        timeout = 5.0
     try:
-        with httpx.Client(base_url=API_BASE_URL, timeout=3.0) as client:
+        with httpx.Client(base_url=API_BASE_URL, timeout=timeout) as client:
             response = client.request(method, path, **kwargs)
             try:
                 data: Any = response.json()
@@ -162,40 +174,88 @@ def offline_answer(reason: str) -> dict[str, Any]:
     }
 
 
-def ask_backend(query: str) -> dict[str, Any]:
-    """调用真实 /api/ask；501 或连接失败时返回占位回答。"""
-    status, data = api_request("POST", "/api/ask", json={"query": query})
-    if status == 200 and isinstance(data, dict):
-        return {
-            "route": data.get("route", "qa"),
-            "matter": data.get("matter"),
-            "confidence": data.get("confidence", {"level": "medium", "reason": "后端未返回置信度"}),
-            "answer": data.get("answer", ""),
-            "steps": data.get("steps", []),
-            "checklist": data.get("checklist", []),
-            "citations": data.get("citations", []),
-            "followups": data.get("followups", []),
-            "problems": data.get("problems", []),
-            "latency_ms": data.get("latency_ms", 0),
-            "mode": "api",
-        }
-    detail = data.get("detail") if isinstance(data, dict) else str(data)
-    if status == 501:
-        return offline_answer("后端问答接口尚未实现（501）")
-    return offline_answer(f"后端返回 {status or '连接失败'}：{detail}")
+def _message_from_response(data: dict[str, Any]) -> dict[str, Any]:
+    """把 /api/ask 的响应转换成前端回答卡片使用的结构。"""
+    return {
+        "route": data.get("route", "qa"),
+        "matter": data.get("matter"),
+        "confidence": data.get("confidence", {"level": "medium", "reason": "后端未返回置信度"}),
+        "answer": data.get("answer", ""),
+        "steps": data.get("steps", []),
+        "checklist": data.get("checklist", []),
+        "citations": data.get("citations", []),
+        "followups": data.get("followups", []),
+        "problems": data.get("problems", []),
+        "latency_ms": data.get("latency_ms", 0),
+        "mode": "api",
+    }
+
+
+def stream_ask(query: str, collector: dict[str, Any], status_box: Any) -> Iterator[str]:
+    """调用流式 /api/ask，逐段产出回答文本。
+
+    meta、citations、final、error 事件的内容写入 collector，供调用方在流结束后读取。
+    """
+    status_box.caption("正在检索资料……")
+    timeout = httpx.Timeout(90.0, connect=5.0)
+    try:
+        with httpx.Client(base_url=API_BASE_URL, timeout=timeout) as client:
+            with client.stream("POST", "/api/ask", json={"query": query, "stream": True}) as response:
+                if response.status_code != 200:
+                    response.read()
+                    try:
+                        detail = response.json().get("detail", response.text)
+                    except ValueError:
+                        detail = response.text
+                    collector["error"] = f"后端返回 {response.status_code}：{detail}"
+                    return
+                event = ""
+                for line in response.iter_lines():
+                    if line.startswith("event:"):
+                        event = line[6:].strip()
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    payload = json.loads(line[5:].strip())
+                    if event == "citations":
+                        collector["citations"] = payload
+                        titles = "、".join(dict.fromkeys(f"《{c['doc_title']}》" for c in payload))
+                        status_box.caption(f"已找到 {len(payload)} 处出处：{titles}，正在生成回答……")
+                    elif event == "delta":
+                        yield payload.get("text", "")
+                    elif event == "final":
+                        collector["final"] = payload
+                    elif event == "error":
+                        collector["error"] = payload.get("detail", "生成失败")
+    except (httpx.HTTPError, ValueError) as exc:
+        collector["error"] = f"无法连接后端 {API_BASE_URL}：{exc}"
+
+
+def run_pending_question(query: str) -> None:
+    """流式渲染一条待回答的问题，结束后把完整回答卡片存入会话。"""
+    collector: dict[str, Any] = {}
+    with st.chat_message("assistant"):
+        status_box = st.empty()
+        st.write_stream(stream_ask(query, collector, status_box))
+    final = collector.get("final")
+    if final:
+        message = _message_from_response(final)
+    else:
+        message = offline_answer(collector.get("error", "后端没有返回回答"))
+    st.session_state.messages.append({"role": "assistant", "content": message})
+    st.rerun()
 
 
 def submit_question(query: str) -> None:
-    """把用户问题与回答追加到会话状态。"""
+    """记录用户问题；真实模式交给对话页流式作答，演示模式直接给出示例回答。"""
     query = query.strip()
     if not query:
         return
     st.session_state.messages.append({"role": "user", "content": query})
     if st.session_state.get("demo_mode", False):
-        answer = demo_answer(query)
+        st.session_state.messages.append({"role": "assistant", "content": demo_answer(query)})
     else:
-        answer = ask_backend(query)
-    st.session_state.messages.append({"role": "assistant", "content": answer})
+        st.session_state.pending_query = query
 
 
 def render_topbar(page: str) -> None:
@@ -328,6 +388,10 @@ def render_chat() -> None:
         else:
             with st.chat_message("assistant"):
                 render_answer(message["content"], idx)
+
+    pending = st.session_state.pop("pending_query", None)
+    if pending:
+        run_pending_question(pending)
 
     prompt = st.chat_input("问点什么…… 例如：校园卡丢了去哪补？")
     if prompt:
@@ -602,6 +666,154 @@ def render_admin_tasks() -> None:
         st.error(f"无法获取任务：{status} {data}")
 
 
+def _notice_form_fields(prefix: str, notice: dict[str, Any] | None, doc_options: dict[str, str]) -> dict[str, Any]:
+    """渲染发布/编辑通知的表单控件，返回用户填写的值（需在 st.form 内调用）。"""
+    notice = notice or {}
+    title = st.text_input("标题（60 字内）", value=notice.get("title", ""), key=f"{prefix}_title")
+    content = st.text_area("正文", value=notice.get("content", ""), height=120, key=f"{prefix}_content")
+    cols = st.columns(2)
+    dept = cols[0].text_input("发布部门", value=notice.get("dept") or "", key=f"{prefix}_dept")
+    current = notice.get("category", "其他")
+    category = cols[1].selectbox(
+        "分类",
+        NOTICE_CATEGORIES,
+        index=NOTICE_CATEGORIES.index(current) if current in NOTICE_CATEGORIES else len(NOTICE_CATEGORIES) - 1,
+        key=f"{prefix}_category",
+    )
+    cols = st.columns(3)
+    pinned = cols[0].checkbox("置顶", value=bool(notice.get("pinned")), key=f"{prefix}_pinned")
+    has_expiry = cols[1].checkbox(
+        "设置截止日期", value=bool(notice.get("expires_at")), key=f"{prefix}_has_expiry"
+    )
+    default_date = date.today() + timedelta(days=30)
+    if notice.get("expires_at"):
+        try:
+            default_date = date.fromisoformat(notice["expires_at"])
+        except ValueError:
+            pass
+    expiry = cols[2].date_input("截止日期", value=default_date, key=f"{prefix}_expiry")
+    labels = ["不关联"] + list(doc_options.keys())
+    current_doc = next((label for label, doc_id in doc_options.items() if doc_id == notice.get("doc_id")), "不关联")
+    doc_label = st.selectbox(
+        "关联知识库文档", labels, index=labels.index(current_doc), key=f"{prefix}_doc"
+    )
+    link = st.text_input("原文链接（可选）", value=notice.get("link") or "", key=f"{prefix}_link")
+    return {
+        "title": title,
+        "content": content,
+        "dept": dept,
+        "category": category,
+        "pinned": pinned,
+        "expires_at": expiry.isoformat() if has_expiry else "",
+        "doc_id": doc_options.get(doc_label, ""),
+        "link": link,
+    }
+
+
+def render_admin_notices() -> None:
+    """管理后台 · 通知管理：发布、编辑、上线/下线、置顶、删除。"""
+    if st.session_state.get("demo_mode"):
+        st.markdown('<div class="cg-section">通知（演示数据）</div>', unsafe_allow_html=True)
+        st.dataframe(DEMO_NOTICES, width="stretch", hide_index=True)
+        st.caption("演示数据仅用于界面验收；关闭演示模式后可发布真实通知。")
+        return
+
+    doc_status, doc_data = api_request("GET", "/api/docs")
+    doc_options: dict[str, str] = {}
+    if doc_status == 200 and isinstance(doc_data, dict):
+        for doc in doc_data.get("docs", []):
+            doc_options[f"{doc['title']}（{doc.get('status', '有效')}）"] = doc["doc_id"]
+
+    st.markdown('<div class="cg-section">发布通知</div>', unsafe_allow_html=True)
+    with st.form("notice_create_form", clear_on_submit=True):
+        values = _notice_form_fields("create", None, doc_options)
+        submitted = st.form_submit_button("发布", type="primary")
+    if submitted:
+        payload = {key: value for key, value in values.items() if value not in ("", None)}
+        payload["pinned"] = values["pinned"]
+        status, data = api_request("POST", "/api/admin/notices", admin=True, json=payload)
+        if status == 200:
+            st.success("通知已发布")
+            st.rerun()
+        else:
+            detail = data.get("detail") if isinstance(data, dict) else data
+            st.error(f"发布失败：{status} {detail}")
+
+    st.markdown('<div class="cg-section">全部通知</div>', unsafe_allow_html=True)
+    status, data = api_request("GET", "/api/admin/notices", admin=True)
+    if status == 401:
+        st.warning("登录已过期，请重新登录。")
+        return
+    if status != 200 or not isinstance(data, dict):
+        st.error(f"无法获取通知：{status} {data}")
+        return
+    notices = data.get("notices", [])
+    if not notices:
+        st.info("还没有通知。上传文档会自动生成通知，也可以在上方手动发布。")
+        return
+
+    for notice in notices:
+        notice_id = notice["notice_id"]
+        pin_tag = "置顶 · " if notice.get("pinned") else ""
+        header = f"[{notice['state']}] {pin_tag}{notice['category']} · {notice['title']}"
+        with st.expander(header):
+            st.markdown(notice["content"])
+            meta = [
+                f"来源：{notice['source']}",
+                f"部门：{notice.get('dept') or '—'}",
+                f"发布：{notice['publish_at']}",
+                f"截止：{notice.get('expires_at') or '长期有效'}",
+            ]
+            if notice.get("doc_title"):
+                meta.append(f"关联文档：《{notice['doc_title']}》")
+            st.caption(" ｜ ".join(meta))
+
+            cols = st.columns(4)
+            offline = notice["state"] == "上线"
+            if cols[0].button("下线" if offline else "重新上线", key=f"nt_toggle_{notice_id}", width="stretch"):
+                result, _ = api_request(
+                    "PUT",
+                    f"/api/admin/notices/{notice_id}",
+                    admin=True,
+                    json={"status": "已下线" if offline else "上线"},
+                )
+                if result == 200:
+                    st.rerun()
+                st.error("操作失败")
+            if cols[1].button(
+                "取消置顶" if notice.get("pinned") else "置顶", key=f"nt_pin_{notice_id}", width="stretch"
+            ):
+                result, _ = api_request(
+                    "PUT",
+                    f"/api/admin/notices/{notice_id}",
+                    admin=True,
+                    json={"pinned": not notice.get("pinned")},
+                )
+                if result == 200:
+                    st.rerun()
+                st.error("操作失败")
+            confirm = cols[3].checkbox("确认删除", key=f"nt_confirm_{notice_id}")
+            if cols[2].button("删除", key=f"nt_delete_{notice_id}", width="stretch", disabled=not confirm):
+                result, _ = api_request("DELETE", f"/api/admin/notices/{notice_id}", admin=True)
+                if result == 200:
+                    st.rerun()
+                st.error("删除失败")
+
+            with st.form(f"notice_edit_{notice_id}"):
+                st.markdown("**编辑**")
+                edited = _notice_form_fields(f"edit_{notice_id}", notice, doc_options)
+                if st.form_submit_button("保存修改"):
+                    result, detail = api_request(
+                        "PUT", f"/api/admin/notices/{notice_id}", admin=True, json=edited
+                    )
+                    if result == 200:
+                        st.success("已保存")
+                        st.rerun()
+                    else:
+                        message = detail.get("detail") if isinstance(detail, dict) else detail
+                        st.error(f"保存失败：{result} {message}")
+
+
 def render_admin_eval() -> None:
     """管理后台 · 评测看板：四个指标、三组对照与消融实验。"""
     if st.session_state.get("demo_mode"):
@@ -649,6 +861,8 @@ def render_admin() -> None:
         render_admin_overview()
     elif admin_page == "知识库管理":
         render_admin_kb()
+    elif admin_page == "通知管理":
+        render_admin_notices()
     elif admin_page == "入库任务":
         render_admin_tasks()
     elif admin_page == "评测看板":
@@ -695,6 +909,78 @@ def _render_user_card() -> None:
     )
 
 
+def _notice_meta_line(notice: dict[str, Any]) -> str:
+    """通知的一行摘要：分类、部门、日期。"""
+    parts = [notice.get("category", "其他")]
+    if notice.get("dept"):
+        parts.append(notice["dept"])
+    parts.append(str(notice.get("publish_at", ""))[:10])
+    return " · ".join(parts)
+
+
+def _render_notice_body(notice: dict[str, Any]) -> None:
+    """渲染通知详情：标签、正文、关联文档与链接、截止日期。"""
+    tags = [notice.get("category", "其他")]
+    if notice.get("pinned"):
+        tags.append("置顶")
+    if notice.get("source") == "自动":
+        tags.append("系统自动生成")
+    st.caption(" · ".join(tags) + f" ｜ {_notice_meta_line(notice)}")
+    st.markdown(notice.get("content", ""))
+    if notice.get("doc_title"):
+        st.caption(f"关联文档：《{notice['doc_title']}》")
+    if notice.get("link"):
+        st.markdown(f"[查看原文]({notice['link']})")
+    if notice.get("expires_at"):
+        st.caption(f"有效期至 {notice['expires_at']}")
+
+
+@st.dialog("通知详情")
+def _show_notice_dialog(notice: dict[str, Any]) -> None:
+    st.subheader(notice.get("title", ""))
+    _render_notice_body(notice)
+
+
+@st.dialog("全部通知", width="large")
+def _show_all_notices_dialog() -> None:
+    category = st.selectbox("分类", ["全部"] + NOTICE_CATEGORIES)
+    params: dict[str, Any] = {"limit": 100}
+    if category != "全部":
+        params["category"] = category
+    status, data = api_request("GET", "/api/notices", params=params)
+    if status != 200 or not isinstance(data, dict):
+        st.error("通知服务暂不可用")
+        return
+    items = data.get("notices", [])
+    if not items:
+        st.info("这个分类下暂时没有通知。")
+        return
+    for item in items:
+        prefix = "置顶 · " if item.get("pinned") else ""
+        with st.expander(f"{prefix}{item['title']}"):
+            _render_notice_body(item)
+
+
+def _render_sidebar_notices() -> None:
+    """真实模式下的侧栏通知：最新 3 条，点击看详情，底部进入全部通知。"""
+    status, data = api_request("GET", "/api/notices", params={"limit": 3})
+    if status != 200 or not isinstance(data, dict):
+        st.sidebar.markdown('<div class="cg-notice empty">通知服务暂不可用</div>', unsafe_allow_html=True)
+        return
+    items = data.get("notices", [])
+    if not items:
+        st.sidebar.markdown('<div class="cg-notice empty">暂无通知</div>', unsafe_allow_html=True)
+        return
+    for item in items:
+        title = item["title"]
+        label = ("置顶 · " if item.get("pinned") else "") + (title if len(title) <= 20 else title[:19] + "…")
+        if st.sidebar.button(label, key=f"notice_{item['notice_id']}", width="stretch"):
+            _show_notice_dialog(item)
+        st.sidebar.caption(_notice_meta_line(item))
+    if st.sidebar.button("全部通知", key="notice_all", width="stretch"):
+        _show_all_notices_dialog()
+
+
 def render_main_sidebar() -> None:
     """主界面侧栏：对话 / 办事向导 / 管理后台。"""
     _render_brand("桂电南宁研究院 · 智能向导")
@@ -729,10 +1015,7 @@ def render_main_sidebar() -> None:
                 unsafe_allow_html=True,
             )
     else:
-        st.sidebar.markdown(
-            '<div class="cg-notice empty">通知接口尚未接入</div>',
-            unsafe_allow_html=True,
-        )
+        _render_sidebar_notices()
 
     _render_demo_toggle()
     _render_user_card()

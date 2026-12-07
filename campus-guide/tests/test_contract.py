@@ -24,6 +24,9 @@ EXPECTED_PATHS = {
     "/api/admin/tasks/{task_id}",
     "/api/docs/{doc_id}/chunks",
     "/api/docs/{doc_id}/disable",
+    "/api/notices",
+    "/api/admin/notices",
+    "/api/admin/notices/{notice_id}",
 }
 
 

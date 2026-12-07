@@ -15,6 +15,7 @@ venv/
 data/chroma/
 data/chunks.jsonl
 data/docs.json
+data/notices.json
 data/parsed/*
 !data/parsed/.gitkeep
 

@@ -26,7 +26,7 @@ echo 前端健康：!FRONTEND_HEALTH!
 
 if !BACKEND!==1 if !FRONTEND!==1 (
   echo 服务检查通过。
-  exit /b 0
+  pause
 )
 echo 服务未完全启动，请查看后端/前端窗口的报错。
-exit /b 1
+pause

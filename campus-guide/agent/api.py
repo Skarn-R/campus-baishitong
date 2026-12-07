@@ -12,17 +12,21 @@ import secrets
 import threading
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from agent.generate import AnswerGenerator
+from agent.generate import AnswerGenerator, cited_indices
 from agent.llm import load_llm_from_env
 from agent.router import IntentRouter
 from kb import manage
+from kb import notices as notices_store
 from kb.build_all import build_knowledge_base
 from retrieval.embed import LocalHashEmbedder
 from retrieval.hybrid import HybridRetriever
@@ -31,7 +35,15 @@ from retrieval.service import RetrievalService
 from retrieval.store import create_chroma_client, get_or_create_collection
 from retrieval.text import split_sentences
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """服务启动后在后台预热索引，避免第一次提问时才加载 Chroma 与 BM25。"""
+    threading.Thread(target=get_state, name="warm-up", daemon=True).start()
+    yield
+
+
 app = FastAPI(
+    lifespan=_lifespan,
     title="校园百事通 API",
     version="0.2.0",
     description="基于 RAG 的校园智能向导 Agent（最小闭环）",
@@ -297,6 +309,67 @@ class LogoutResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# 通知模型
+# ---------------------------------------------------------------------------
+class NoticeInfo(BaseModel):
+    """一条通知。"""
+
+    notice_id: str
+    title: str
+    content: str
+    dept: str | None = None
+    category: str
+    pinned: bool = False
+    publish_at: str
+    expires_at: str | None = None
+    doc_id: str | None = None
+    doc_title: str | None = None
+    link: str | None = None
+    source: Literal["手动", "自动"] = "手动"
+    state: Literal["上线", "已下线", "已过期"] = "上线"
+
+
+class NoticeListResponse(BaseModel):
+    """通知列表响应。"""
+
+    notices: list[NoticeInfo] = Field(default_factory=list)
+
+
+class NoticeCreateRequest(BaseModel):
+    """发布通知请求。"""
+
+    title: str
+    content: str
+    dept: str | None = None
+    category: str = "其他"
+    pinned: bool = False
+    expires_at: str | None = None
+    doc_id: str | None = None
+    link: str | None = None
+
+
+class NoticeUpdateRequest(BaseModel):
+    """编辑通知请求；只传需要修改的字段。"""
+
+    title: str | None = None
+    content: str | None = None
+    dept: str | None = None
+    category: str | None = None
+    pinned: bool | None = None
+    expires_at: str | None = None
+    doc_id: str | None = None
+    link: str | None = None
+    status: Literal["上线", "已下线"] | None = None
+
+
+class NoticeDeleteResponse(BaseModel):
+    """删除通知响应。"""
+
+    ok: bool = True
+    notice_id: str
+
+
+# ---------------------------------------------------------------------------
 # 依赖与辅助
 # ---------------------------------------------------------------------------
 _TOKEN_LOCK = threading.Lock()
@@ -544,62 +617,146 @@ def search(req: SearchRequest) -> SearchResponse:
 # ---------------------------------------------------------------------------
 # 问答接口
 # ---------------------------------------------------------------------------
+_INVALID_ANSWER = "这个我不能帮你处理，请换一个校园事务相关的问题。"
+_CHITCHAT_ANSWER = "你好，我是校园百事通，可以问我报销、校园卡、缓考等校园事务。"
+_REFUSE_ANSWER = "这个我暂时没查到相关规定。建议直接咨询相关部门，或换一个说法再问一次。"
+
+
+def _build_citations(hits: list[Any]) -> list[Citation]:
+    return [
+        Citation(
+            idx=index,
+            chunk_id=hit["chunk_id"],
+            doc_title=hit["doc_title"],
+            section_path=hit["section_path"],
+            page=hit["page"],
+            snippet=hit["text"][:300],
+            source_url=hit["source_url"],
+        )
+        for index, hit in enumerate(hits, 1)
+    ]
+
+
+def _plan_ask(query: str) -> tuple[str, list[Any], tuple[str, Confidence] | None]:
+    """路由并检索；不需要生成时直接给出答案。
+
+    Returns:
+        (路由名, 命中的知识块, 提前给出的 (答案, 置信度)；需要生成时为 None)。
+    """
+    state = get_state()
+    route_name = state["router"].route(query)["route"]
+    if route_name == "invalid":
+        return route_name, [], (_INVALID_ANSWER, Confidence(level="low", reason="问题不在允许范围内"))
+    if route_name == "chitchat":
+        return route_name, [], (_CHITCHAT_ANSWER, Confidence(level="medium", reason="问候或闲聊"))
+    hits = state["service"].search(query, top_k=5)
+    refuse_threshold = float(os.environ.get("REFUSE_SCORE", "0.15"))
+    if not hits or hits[0]["score"] < refuse_threshold:
+        return route_name, [], (_REFUSE_ANSWER, Confidence(level="low", reason="知识库中没有足够依据"))
+    return route_name, hits, None
+
+
+def _grade(streamed: Any, hits: list[Any]) -> Confidence:
+    """按引用校验结果给出置信度；模型不再自评。"""
+    answer = streamed.result["answer"]
+    citation_texts = {index: hit["text"] for index, hit in enumerate(hits, 1)}
+    problems = get_state()["service"].verify(answer, citation_texts)
+    sentence_count = max(1, len(split_sentences(answer)))
+    if streamed.from_llm:
+        if "没查到" in answer or not cited_indices(answer):
+            level = "low"
+        elif not problems:
+            level = "high"
+        elif len(problems) <= max(1, sentence_count // 2):
+            level = "medium"
+        else:
+            level = "low"
+    else:
+        level = streamed.result["confidence"]
+        if len(problems) > max(1, sentence_count // 2):
+            level = "low"
+    return Confidence(level=level, reason=_confidence_reason(level))
+
+
+def _record_latency(started: float) -> int:
+    latency = int((time.time() - started) * 1000)
+    _LATENCIES.append(latency)
+    del _LATENCIES[:-200]
+    return latency
+
+
+def _sse(event: str, data: Any) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _ask_stream(query: str) -> Any:
+    """SSE 事件流：meta → citations → delta* → final（出错时 error）。"""
+    started = time.time()
+    msg_id = f"m_{uuid.uuid4().hex[:12]}"
+    try:
+        route_name, hits, early = _plan_ask(query)
+        yield _sse("meta", {"msg_id": msg_id, "route": route_name})
+        citations = _build_citations(hits)
+        if early is not None:
+            answer, confidence = early
+            yield _sse("delta", {"text": answer})
+            citations = []
+        else:
+            yield _sse("citations", [item.model_dump() for item in citations])
+            streamed = get_state()["generator"].stream(query, hits)
+            for piece in streamed:
+                yield _sse("delta", {"text": piece})
+            answer = streamed.result["answer"]
+            confidence = _grade(streamed, hits)
+        response = AskResponse(
+            msg_id=msg_id,
+            route=route_name,  # type: ignore[arg-type]
+            answer=answer,
+            citations=citations,
+            checklist=[],
+            confidence=confidence,
+            followups=[],
+            latency_ms=_record_latency(started),
+        )
+        yield _sse("final", response.model_dump())
+    except Exception as exc:  # noqa: BLE001
+        yield _sse("error", {"detail": f"生成失败：{exc}"})
+
+
 @app.post(
     "/api/ask",
     response_model=AskResponse,
     summary="问答主入口",
 )
-def ask(req: AskRequest) -> AskResponse:
-    """完成路由、检索、生成、引用校验与卡片组装。"""
+def ask(req: AskRequest) -> Any:
+    """完成路由、检索、生成、引用校验与卡片组装。
+
+    `stream=true` 时返回 `text/event-stream`，事件依次为
+    meta、citations、delta（多次）、final；`stream=false` 返回完整 JSON。
+    """
     query = req.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="query 不能为空")
 
+    if req.stream:
+        return StreamingResponse(
+            _ask_stream(query),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     started = time.time()
-    state = get_state()
-    route = state["router"].route(query)
-    route_name = route["route"]
-
-    if route_name == "invalid":
-        answer = "这个我不能帮你处理，请换一个校园事务相关的问题。"
-        confidence = Confidence(level="low", reason="问题不在允许范围内")
+    route_name, hits, early = _plan_ask(query)
+    if early is not None:
+        answer, confidence = early
         citations: list[Citation] = []
-    elif route_name == "chitchat":
-        answer = "你好，我是校园百事通，可以问我报销、校园卡、缓考等校园事务。"
-        confidence = Confidence(level="medium", reason="问候或闲聊")
-        citations = []
     else:
-        hits = state["service"].search(query, top_k=5)
-        refuse_threshold = float(os.environ.get("REFUSE_SCORE", "0.15"))
-        if not hits or hits[0]["score"] < refuse_threshold:
-            answer = "这个我暂时没查到相关规定。建议直接咨询相关部门，或换一个说法再问一次。"
-            confidence = Confidence(level="low", reason="知识库中没有足够依据")
-            citations = []
-        else:
-            generation = state["generator"].generate(query, hits)
-            answer = generation["answer"]
-            level = generation["confidence"]
-            citation_texts = {index: hit["text"] for index, hit in enumerate(hits, 1)}
-            problems = state["service"].verify(answer, citation_texts)
-            if len(problems) > max(1, len(split_sentences(answer)) // 2):
-                level = "low"
-            confidence = Confidence(level=level, reason=_confidence_reason(level))
-            citations = [
-                Citation(
-                    idx=index,
-                    chunk_id=hit["chunk_id"],
-                    doc_title=hit["doc_title"],
-                    section_path=hit["section_path"],
-                    page=hit["page"],
-                    snippet=hit["text"][:300],
-                    source_url=hit["source_url"],
-                )
-                for index, hit in enumerate(hits, 1)
-            ]
-
-    latency = int((time.time() - started) * 1000)
-    _LATENCIES.append(latency)
-    del _LATENCIES[:-200]
+        streamed = get_state()["generator"].stream(query, hits)
+        for _ in streamed:
+            pass
+        answer = streamed.result["answer"]
+        confidence = _grade(streamed, hits)
+        citations = _build_citations(hits)
     return AskResponse(
         msg_id=f"m_{uuid.uuid4().hex[:12]}",
         route=route_name,  # type: ignore[arg-type]
@@ -608,7 +765,7 @@ def ask(req: AskRequest) -> AskResponse:
         checklist=[],
         confidence=confidence,
         followups=[],
-        latency_ms=latency,
+        latency_ms=_record_latency(started),
     )
 
 
@@ -864,6 +1021,103 @@ def disable_doc(doc_id: str) -> DisableResponse:
         raise HTTPException(status_code=404, detail="文档不存在") from exc
     _reload_state()
     return DisableResponse(ok=True, doc_id=doc_id)
+
+
+# ---------------------------------------------------------------------------
+# 通知接口
+# ---------------------------------------------------------------------------
+def _doc_title_of(doc_id: str | None) -> str | None:
+    """按文档 ID 查标题；不存在时抛出 400。"""
+    if not doc_id:
+        return None
+    for doc in _load_docs().get("docs", []):
+        if doc.get("doc_id") == doc_id:
+            return doc.get("title")
+    raise HTTPException(status_code=400, detail="关联的文档不存在")
+
+
+@app.get(
+    "/api/notices",
+    response_model=NoticeListResponse,
+    summary="通知列表（对外）",
+)
+def list_public_notices(category: str | None = None, limit: int = 20) -> NoticeListResponse:
+    """返回上线且未过期的通知：置顶在前，其次按发布时间从新到旧。"""
+    items = notices_store.list_notices(category=category, limit=max(1, min(limit, 100)))
+    return NoticeListResponse(notices=[NoticeInfo(**item) for item in items])
+
+
+@app.get(
+    "/api/admin/notices",
+    response_model=NoticeListResponse,
+    summary="通知列表（管理端）",
+    dependencies=[Depends(require_admin)],
+)
+def list_admin_notices() -> NoticeListResponse:
+    """返回全部通知，含已下线与已过期。"""
+    items = notices_store.list_notices(include_hidden=True)
+    return NoticeListResponse(notices=[NoticeInfo(**item) for item in items])
+
+
+@app.post(
+    "/api/admin/notices",
+    response_model=NoticeInfo,
+    summary="发布通知",
+    dependencies=[Depends(require_admin)],
+)
+def create_notice(req: NoticeCreateRequest) -> NoticeInfo:
+    """管理员手动发布一条通知。"""
+    doc_title = _doc_title_of(req.doc_id)
+    try:
+        item = notices_store.create_notice(
+            title=req.title,
+            content=req.content,
+            dept=req.dept,
+            category=req.category,
+            pinned=req.pinned,
+            expires_at=req.expires_at,
+            doc_id=req.doc_id,
+            doc_title=doc_title,
+            link=req.link,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return NoticeInfo(**item)
+
+
+@app.put(
+    "/api/admin/notices/{notice_id}",
+    response_model=NoticeInfo,
+    summary="编辑或下线通知",
+    dependencies=[Depends(require_admin)],
+)
+def update_notice(notice_id: str, req: NoticeUpdateRequest) -> NoticeInfo:
+    """修改通知字段；status 传“已下线”即下线，传“上线”即重新上线。"""
+    fields = req.model_dump(exclude_none=True)
+    if "doc_id" in fields:
+        fields["doc_title"] = _doc_title_of(fields["doc_id"])
+    try:
+        item = notices_store.update_notice(notice_id, **fields)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="通知不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return NoticeInfo(**item)
+
+
+@app.delete(
+    "/api/admin/notices/{notice_id}",
+    response_model=NoticeDeleteResponse,
+    summary="删除通知",
+    dependencies=[Depends(require_admin)],
+)
+def delete_notice(notice_id: str) -> NoticeDeleteResponse:
+    """永久删除一条通知。"""
+    try:
+        notices_store.delete_notice(notice_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="通知不存在") from exc
+    return NoticeDeleteResponse(ok=True, notice_id=notice_id)
 
 
 # ---------------------------------------------------------------------------
