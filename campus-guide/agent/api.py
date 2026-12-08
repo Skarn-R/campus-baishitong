@@ -26,6 +26,15 @@ import config
 from agent.feedback import save_feedback
 from agent.generate import AnswerGenerator, cited_indices
 from agent.llm import load_llm_from_env
+from agent.logging_setup import (
+    clear_log_files,
+    delete_log_file,
+    list_log_files,
+    log_dir,
+    read_log_file,
+    setup_logging,
+    storage_info,
+)
 from agent.router import IntentRouter
 from agent.session import SessionState, session_store
 from agent.sop.engine import SOPEngine
@@ -40,13 +49,7 @@ from retrieval.service import RetrievalService
 from retrieval.store import create_chroma_client, get_or_create_collection
 from retrieval.text import split_sentences
 
-logger = logging.getLogger("campus_guide")
-if not logger.handlers:
-    _handler = logging.StreamHandler()
-    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
-    logger.addHandler(_handler)
-logger.setLevel(config.log_level())
-logger.propagate = False
+logger = setup_logging()
 
 
 def _log_event(level: int, event: str, **fields: Any) -> None:
@@ -71,6 +74,10 @@ app = FastAPI(
 
 
 
+_LOG_SKIP_PREFIXES = ("/api/admin/logs",)
+"""日志管理接口自身的访问不写日志，避免“删日志的日志”反复重建文件。"""
+
+
 @app.middleware("http")
 async def _access_log(request: Request, call_next: Any) -> Any:
     """记录结构化访问日志：方法、路径、状态码、耗时；不记录问题原文与 IP。"""
@@ -90,15 +97,16 @@ async def _access_log(request: Request, call_next: Any) -> Any:
         )
         raise
     elapsed = int((time.perf_counter() - started) * 1000)
-    _log_event(
-        logging.INFO,
-        "request",
-        request_id=request_id,
-        method=request.method,
-        path=request.url.path,
-        status=response.status_code,
-        latency_ms=elapsed,
-    )
+    if not request.url.path.startswith(_LOG_SKIP_PREFIXES):
+        _log_event(
+            logging.INFO,
+            "request",
+            request_id=request_id,
+            method=request.method,
+            path=request.url.path,
+            status=response.status_code,
+            latency_ms=elapsed,
+        )
     response.headers["X-Request-Id"] = request_id
     return response
 
@@ -517,6 +525,54 @@ class SOPResponse(BaseModel):
     slots: dict[str, str] = Field(default_factory=dict)
     draft_notice: str
     message: str = ""
+
+
+# ---------------------------------------------------------------------------
+# 日志模型
+# ---------------------------------------------------------------------------
+class LogFileInfo(BaseModel):
+    """一个按日切分的日志文件。"""
+
+    name: str
+    date: str
+    size_bytes: int
+    lines: int
+
+
+class LogListResponse(BaseModel):
+    """日志文件列表与目录概况。"""
+
+    directory: str
+    retention_days: int
+    total_size_bytes: int
+    file_count: int
+    files: list[LogFileInfo] = Field(default_factory=list)
+
+
+class LogEntry(BaseModel):
+    """一条日志。"""
+
+    ts: str
+    level: str
+    event: str
+    fields: dict[str, Any] = Field(default_factory=dict)
+
+
+class LogContentResponse(BaseModel):
+    """日志内容。"""
+
+    name: str
+    scanned: int
+    returned: int
+    entries: list[LogEntry] = Field(default_factory=list)
+
+
+class LogDeleteResponse(BaseModel):
+    """删除日志响应。"""
+
+    ok: bool = True
+    name: str | None = None
+    deleted: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -1145,6 +1201,92 @@ def stats() -> StatsResponse:
         model=config.llm_model() if llm is not None else None,
         avg_latency_ms=int(sum(recent) / len(recent)) if recent else None,
     )
+
+
+# ---------------------------------------------------------------------------
+# 日志管理接口
+# ---------------------------------------------------------------------------
+@app.get(
+    "/api/admin/logs",
+    response_model=LogListResponse,
+    summary="日志文件列表",
+    dependencies=[Depends(require_admin)],
+)
+def admin_logs() -> LogListResponse:
+    """返回按日切分的日志文件与目录概况。"""
+    files = list_log_files()
+    return LogListResponse(
+        directory=str(log_dir()),
+        retention_days=config.log_retention_days(),
+        total_size_bytes=sum(item["size_bytes"] for item in files),
+        file_count=len(files),
+        files=[LogFileInfo(**item) for item in files],
+    )
+
+
+@app.delete(
+    "/api/admin/logs",
+    response_model=LogDeleteResponse,
+    summary="清空全部日志",
+    dependencies=[Depends(require_admin)],
+)
+def admin_logs_clear() -> LogDeleteResponse:
+    """删除全部日志文件。"""
+    return LogDeleteResponse(ok=True, deleted=clear_log_files())
+
+
+@app.get(
+    "/api/admin/logs/{name}",
+    response_model=LogContentResponse,
+    summary="日志内容",
+    dependencies=[Depends(require_admin)],
+)
+def admin_log_content(
+    name: str,
+    limit: int = 200,
+    level: str | None = None,
+    event: str | None = None,
+    keyword: str | None = None,
+) -> LogContentResponse:
+    """读取日志文件最近 N 行，可按级别、事件、关键词筛选。"""
+    levels = [item.strip() for item in (level or "").split(",") if item.strip()]
+    try:
+        data = read_log_file(
+            name,
+            limit=max(1, min(limit, 2000)),
+            levels=levels,
+            event=event,
+            keyword=keyword,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="日志文件不存在") from exc
+    return LogContentResponse(
+        name=data["name"],
+        scanned=data["scanned"],
+        returned=data["returned"],
+        entries=[LogEntry(**item) for item in data["entries"]],
+    )
+
+
+@app.delete(
+    "/api/admin/logs/{name}",
+    response_model=LogDeleteResponse,
+    summary="删除单个日志文件",
+    dependencies=[Depends(require_admin)],
+)
+def admin_log_delete(name: str) -> LogDeleteResponse:
+    """删除指定日期的日志文件。"""
+    try:
+        delete_log_file(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="日志文件不存在") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail=f"文件被占用，无法删除：{exc}") from exc
+    return LogDeleteResponse(ok=True, name=name, deleted=1)
 
 
 # ---------------------------------------------------------------------------

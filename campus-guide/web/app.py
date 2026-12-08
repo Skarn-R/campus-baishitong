@@ -38,7 +38,7 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 API_BASE_URL = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 PAGES = ("对话", "办事向导", "管理后台")
-ADMIN_PAGES = ("概览", "知识库管理", "通知管理", "入库任务", "评测看板")
+ADMIN_PAGES = ("概览", "知识库管理", "通知管理", "入库任务", "评测看板", "日志管理")
 NOTICE_CATEGORIES = ["教务", "后勤", "财务", "学工", "其他"]
 
 CSS = """
@@ -926,6 +926,105 @@ def render_admin_eval() -> None:
     st.caption("指标由 eval/run_eval.py 生成，判定为纯规则指标；逐题明细见 eval/results/per_question.csv。")
 
 
+def _format_size(size: int) -> str:
+    """把字节数格式化为易读大小。"""
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GB"
+
+
+def render_admin_logs() -> None:
+    """管理后台 · 日志管理：查看、筛选、搜索与删除按日日志。"""
+    if st.session_state.get("demo_mode"):
+        st.info("演示模式不展示真实日志；关闭演示模式并用管理员账号登录后可查看。")
+        return
+    st.markdown('<div class="cg-section">日志管理</div>', unsafe_allow_html=True)
+    notice = st.session_state.pop("log_notice", None)
+    if notice:
+        st.success(notice)
+
+    status, data = api_request("GET", "/api/admin/logs", admin=True)
+    if status == 401:
+        st.warning("登录已过期，请重新登录。")
+        return
+    if status != 200 or not isinstance(data, dict):
+        st.error(f"无法读取日志：{status} {data}")
+        return
+
+    files = data.get("files") or []
+    cols = st.columns(4)
+    cols[0].metric("文件数", data.get("file_count", 0))
+    cols[1].metric("总占用", _format_size(data.get("total_size_bytes", 0)))
+    cols[2].metric("保留天数", data.get("retention_days", 0))
+    cols[3].metric("最近文件", files[0]["date"] if files else "—")
+    st.caption(f"日志目录：{data.get('directory')}")
+    if st.button("刷新", key="logs_refresh"):
+        st.rerun()
+    if not files:
+        st.info("还没有日志文件。")
+        return
+
+    labels = [f"{item['date']}（{item['lines']} 条 · {_format_size(item['size_bytes'])}）" for item in files]
+    choice = st.selectbox("选择日志文件", labels, key="logs_file")
+    selected = files[labels.index(choice)]
+
+    c1, c2, c3, c4 = st.columns([0.8, 1.2, 1.2, 1.6])
+    limit = c1.selectbox("显示行数", [100, 200, 500, 1000], index=1, key="logs_limit")
+    levels = c2.multiselect("级别", ["DEBUG", "INFO", "WARNING", "ERROR"], default=[], key="logs_level")
+    event = c3.text_input("事件", placeholder="如 request", key="logs_event")
+    keyword = c4.text_input("关键词", placeholder="在整行中搜索", key="logs_keyword")
+
+    params: dict[str, Any] = {"limit": limit}
+    if levels:
+        params["level"] = ",".join(levels)
+    if event.strip():
+        params["event"] = event.strip()
+    if keyword.strip():
+        params["keyword"] = keyword.strip()
+    content_status, content = api_request(
+        "GET", f"/api/admin/logs/{selected['name']}", admin=True, params=params
+    )
+    if content_status != 200 or not isinstance(content, dict):
+        st.error(f"无法读取日志内容：{content_status} {content}")
+        return
+    rows = []
+    for entry in content.get("entries", []):
+        detail = json.dumps(entry.get("fields") or {}, ensure_ascii=False)
+        rows.append({
+            "时间": entry.get("ts", ""),
+            "级别": entry.get("level", ""),
+            "事件": entry.get("event", ""),
+            "详情": detail if len(detail) <= 300 else detail[:297] + "…",
+        })
+    if rows:
+        st.dataframe(rows, width="stretch", hide_index=True)
+    else:
+        st.info("当前筛选条件下没有日志。")
+    st.caption(f"在最近 {content.get('scanned', 0)} 行中匹配 {content.get('returned', 0)} 条。")
+
+    with st.expander("删除日志"):
+        st.markdown(f"**删除 {selected['name']}**")
+        confirm = st.checkbox(f"确认删除 {selected['name']}", key=f"log_del_{selected['name']}")
+        if st.button("删除该文件", disabled=not confirm, key=f"log_del_btn_{selected['name']}"):
+            result, detail = api_request("DELETE", f"/api/admin/logs/{selected['name']}", admin=True)
+            if result == 200:
+                st.session_state.log_notice = f"已删除 {selected['name']}"
+                st.rerun()
+            st.error(f"删除失败：{result} {detail}")
+        st.divider()
+        st.markdown("**清空全部日志**")
+        confirm_all = st.checkbox("确认清空全部日志（不可恢复）", key="log_clear_confirm")
+        if st.button("清空全部", disabled=not confirm_all, key="log_clear_btn"):
+            result, detail = api_request("DELETE", "/api/admin/logs", admin=True)
+            if result == 200 and isinstance(detail, dict):
+                st.session_state.log_notice = f"已删除 {detail.get('deleted', 0)} 个日志文件"
+                st.rerun()
+            st.error(f"清空失败：{result} {detail}")
+
+
 def render_admin() -> None:
     """渲染管理后台外壳：登录门禁与模块分发。"""
     admin_page = st.session_state.get("admin_page", "概览")
@@ -959,6 +1058,8 @@ def render_admin() -> None:
         render_admin_tasks()
     elif admin_page == "评测看板":
         render_admin_eval()
+    elif admin_page == "日志管理":
+        render_admin_logs()
 
 
 def _on_demo_change() -> None:

@@ -122,5 +122,13 @@ def log_level() -> str:
     return _get("LOG_LEVEL", "INFO").upper()
 
 
+def log_dir() -> Path:
+    return _path("LOG_DIR", "logs")
+
+
+def log_retention_days() -> int:
+    return max(1, _int("LOG_RETENTION_DAYS", 14))
+
+
 def tool_timeout() -> float:
     return _float("TOOL_TIMEOUT", 8.0)

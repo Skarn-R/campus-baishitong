@@ -249,6 +249,28 @@
 `answer_correct_rate`、`refuse_correct_rate`、`citation_pass_rate`、`avg_latency_ms`、
 `p50_latency_ms`。没有对应题型的比率不作为结论（看板显示 `—`）。
 
+## 23. `GET /api/admin/logs` · 日志（管理）
+
+返回日志目录概况与按日文件列表。需 `X-Admin-Token`。
+字段：`directory`、`retention_days`、`total_size_bytes`、`file_count`、
+`files[]`（`name`、`date`、`size_bytes`、`lines`，按日期倒序）。错误：`401`、`503`。
+
+## 24. `GET /api/admin/logs/{name}` · 日志（管理）
+
+读取指定日志文件最近 N 行并筛选。查询参数：`limit`（默认 200，最大 2000）、
+`level`（逗号分隔，如 `WARNING,ERROR`）、`event`（事件名包含匹配）、
+`keyword`（整行包含匹配）。响应：`{name, scanned, returned, entries[]}`，
+每条含 `ts`、`level`、`event`、`fields`。错误：`400`（文件名不合法）、`401`、`404`、`503`。
+
+## 25. `DELETE /api/admin/logs/{name}` · 日志（管理）
+
+删除单个日志文件；正在写入的当天文件会先关闭再删。
+响应：`{ok, name, deleted}`。错误：`400`、`401`、`404`、`409`（文件被占用）、`503`。
+
+## 26. `DELETE /api/admin/logs` · 日志（管理）
+
+清空全部日志文件。响应：`{ok, deleted}`。错误：`401`、`503`。
+
 ## 内部模块契约
 
 | 模块 | 函数/方法 | 输入 | 输出 |
