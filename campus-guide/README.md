@@ -8,7 +8,7 @@
 
 - `GET /api/health` 返回 `200`。
 - 已实现：`/api/search`、`/api/ask`、`/api/docs`、`/api/stats`、`/api/upload`、`/api/ingest`、`/api/admin/login`、`/api/admin/logout`、`/api/admin/tasks`、文档切块预览与禁用。
-- 已实现：`/api/matters`、`/api/sop/*`、天气 `/api/tools/weather`、`/api/feedback`；校历、电话、空教室工具仍返回 `501`。
+- 已实现：`/api/matters`、`/api/sop/*`、天气 `/api/tools/weather`（Open-Meteo）、`/api/feedback`；校历、电话、空教室工具因数据源尚未确认仍返回 `501`。
 - Streamlit 1.68.0 已安装。主界面三页：对话 / 办事向导 / 管理后台。
 - 管理后台为独立侧栏界面，含五个模块：概览 / 知识库管理 / 通知管理 / 入库任务 / 评测看板；可“返回主界面”。
 - 空态进入管理后台先显示管理员登录；演示模式直接进入后台。
@@ -89,6 +89,12 @@ cp .env.example .env
 pip install fastapi uvicorn pydantic python-multipart pyyaml httpx pytest
 ```
 
+**可选依赖**：语义嵌入（`EMBEDDING_PROVIDER=bge` 时需要，默认 `hash` 模式不需要）：
+```bash
+pip install sentence-transformers>=3.0
+```
+首次使用 bge 模式需联网下载约 100MB 模型权重，之后完全离线可用。
+
 ## 构建知识库
 
 先用示例文档跑通（`data/raw/` 已被 `.gitignore` 忽略，不会提交）：
@@ -155,7 +161,15 @@ python -m eval.run_eval --help
 docker compose up --build
 ```
 
-当前只启动后端服务；前端按上面的 `streamlit run` 单独启动。
+**重要**：当前只启动后端服务；前端按上面的 `streamlit run` 单独启动。
+
+**首次运行注意**：容器内 `data/` 目录为空（`.dockerignore` 排除），需挂载本地知识库：
+```yaml
+# docker-compose.yml 添加
+volumes:
+  - ./data:/app/data:ro  # 只读挂载，避免容器修改本地数据
+```
+或先在容器内构建知识库（需挂载 `data/raw`）。
 
 ## Chroma 向量库
 

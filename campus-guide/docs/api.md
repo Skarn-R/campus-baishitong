@@ -3,7 +3,7 @@
 已实现：`/api/search`、`/api/ask`、`/api/docs`、`/api/stats`、`/api/upload`、`/api/ingest`、
 管理员登录/登出/任务、文档切块预览与禁用、通知（公开列表 + 管理端增删改）、
 办事向导、天气工具、反馈、评测汇总。`/api/ask` 支持 SSE 流式与评测用消融模式。
-`/api/tools/{name}`、`/api/feedback` 已实现（weather 接入 Open-Meteo；其他工具因数据源待确认仍返回 `501`）。
+`/api/tools/{name}` 与 `/api/feedback` 已实现（weather 接入 Open-Meteo；calendar/contact/classroom 因数据源待确认仍返回 `501`）。
 请求与响应字段在此冻结；实现阶段不得擅自增删字段。
 
 ## 通用约定

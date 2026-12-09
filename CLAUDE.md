@@ -131,7 +131,7 @@ kb/parse.py · kb/clean.py · kb/chunk.py
 
 - `agent/api.py` 是接口契约的唯一来源，Pydantic 请求/响应模型与路由都在这里；改动字段必须同步 `docs/api.md`。
 - `campus-guide/config.py` 是配置的唯一入口：导入时加载 `.env`，读取函数在调用时读 `os.environ`（便于测试 monkeypatch）。`TOP_K`、`RECALL_N`、`RRF_K`、`REFUSE_SCORE`、`LLM_TEMPERATURE`、路径与日志级别都从这里取，不要在各模块直接 `os.environ.get`。
-- 10 个基础接口 + 5 个管理接口：search/ask/docs/stats/upload/ingest/admin login/logout/tasks/task detail/docs chunks/disable 已实现；`/api/tools/{name}` 与 `/api/feedback` 仍返回 501。
+- 26 个 API 路径（健康检查、问答检索、管理认证、知识库管理、办事向导、工具、通知、反馈、评测汇总）；`/api/feedback` 已实现，`/api/tools/weather` 接入 Open-Meteo，`calendar`/`contact`/`classroom` 因数据源待确认仍返回 501。
 - `kb/chunk.py` 定义 13 字段 `ChunkMetadata`，是知识库、检索、引用、评测共用的数据结构。
 - `retrieval/store.py` 是 Chroma 的唯一入口：加载 `campus-guide/.env`、创建 `PersistentClient`、关闭匿名遥测，默认目录 `data/chroma`。Chroma 为嵌入式使用，不需要单独启动服务。
 - `retrieval/embed.py` 当前使用 `LocalHashEmbedder`（字符 bigram 哈希到 512 维），`retrieval/rerank.py` 使用 `LocalOverlapReranker` 词面打分；二者是可运行基线，不是语义模型，后续可替换为 bge 或云 API。
