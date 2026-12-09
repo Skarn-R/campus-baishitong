@@ -172,8 +172,8 @@ class SearchFilters(BaseModel):
 class SearchRequest(BaseModel):
     """检索请求。"""
 
-    query: str
-    top_k: int | None = Field(default=None, gt=0)
+    query: str = Field(max_length=500)
+    top_k: int | None = Field(default=None, gt=0, le=20)
     filters: SearchFilters | None = None
 
 
@@ -220,7 +220,7 @@ ABLATION_MODES = (
 class AskRequest(BaseModel):
     """问答请求。"""
 
-    query: str
+    query: str = Field(max_length=500)
     session_id: str | None = None
     user: AskUser | None = None
     stream: bool = False
@@ -1010,17 +1010,39 @@ def _ask_stream(query: str, ablation: str | None = None) -> Any:
         yield _sse("error", {"detail": "生成失败，请重试"})
 
 
+# /api/ask 限流（令牌桶，20 次/分钟/IP）
+_ASK_BUCKETS: dict[str, tuple[float, int]] = {}  # IP -> (last_refill, tokens)
+_ASK_LOCK = threading.Lock()
+
+
+def _check_ask_rate(ip: str) -> None:
+    """令牌桶限流：每 IP 20 次/分钟。"""
+    now = time.time()
+    max_tokens = 20
+    refill_rate = max_tokens / 60.0  # 每秒补充速率
+    with _ASK_LOCK:
+        last, tokens = _ASK_BUCKETS.get(ip, (now, max_tokens))
+        elapsed = now - last
+        tokens = min(max_tokens, tokens + elapsed * refill_rate)
+        if tokens < 1:
+            raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
+        _ASK_BUCKETS[ip] = (now, tokens - 1)
+
+
 @app.post(
     "/api/ask",
     response_model=AskResponse,
     summary="问答主入口",
 )
-def ask(req: AskRequest) -> Any:
+def ask(req: AskRequest, request: Request) -> Any:
     """完成路由、检索、生成、引用校验与卡片组装。
 
     `stream=true` 时返回 `text/event-stream`，事件依次为
     meta、citations、delta（多次）、final；`stream=false` 返回完整 JSON。
     """
+    ip = request.client.host if request.client else "unknown"
+    _check_ask_rate(ip)
+
     query = req.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="query 不能为空")
@@ -1391,6 +1413,9 @@ def upload(
     if Path(name).suffix.lower() not in (".pdf", ".docx", ".txt", ".md"):
         raise HTTPException(status_code=400, detail="仅支持 pdf/docx/txt/md")
     data = file.file.read()
+    max_size = 20 * 1024 * 1024  # 20 MB
+    if len(data) > max_size:
+        raise HTTPException(status_code=413, detail=f"文件超过 {max_size // 1024 // 1024} MB 限制")
     if not data:
         raise HTTPException(status_code=400, detail="文件是空的")
     path = manage.save_upload(name, data)
@@ -1637,18 +1662,94 @@ def _safe_compare(a: str, b: str) -> bool:
     return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
+def _hash_password(password: str) -> str:
+    """scrypt 哈希，返回 'scrypt:<salt_hex>:<hash_hex'。"""
+    import hashlib
+    import os
+    salt = os.urandom(16)
+    hashed = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return f"scrypt:{salt.hex()}:{hashed.hex()}"
+
+
+def _verify_password(password: str, stored: str) -> bool:
+    """校验口令与哈希。stored 格式 'scrypt:<salt_hex>:<hash_hex>'。"""
+    import hashlib
+    if not stored.startswith("scrypt:"):
+        return False
+    parts = stored.split(":")
+    if len(parts) != 3:
+        return False
+    try:
+        salt = bytes.fromhex(parts[1])
+        expected = bytes.fromhex(parts[2])
+        actual = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+        return secrets.compare_digest(actual, expected)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# 失败计数与锁定（进程内，单实例）
+_LOGIN_FAILS: dict[str, int] = {}  # IP -> 失败次数
+_LOGIN_LOCKED: dict[str, float] = {}  # IP -> 解锁时间戳
+_LOGIN_LOCK = threading.Lock()
+
+
+def _check_rate_limit(ip: str) -> None:
+    """登录失败限速：同 IP 累计 10 次失败锁定 15 分钟。"""
+    now = time.time()
+    with _LOGIN_LOCK:
+        if ip in _LOGIN_LOCKED:
+            if now < _LOGIN_LOCKED[ip]:
+                remain = int(_LOGIN_LOCKED[ip] - now)
+                raise HTTPException(status_code=429, detail=f"失败次数过多，请 {remain} 秒后重试")
+            del _LOGIN_LOCKED[ip]
+            _LOGIN_FAILS.pop(ip, None)
+
+
+def _record_fail(ip: str) -> None:
+    """记录失败，累计 10 次锁定 15 分钟。"""
+    with _LOGIN_LOCK:
+        _LOGIN_FAILS[ip] = _LOGIN_FAILS.get(ip, 0) + 1
+        if _LOGIN_FAILS[ip] >= 10:
+            _LOGIN_LOCKED[ip] = time.time() + 900
+            _log_event(logging.WARNING, "login_locked", ip=ip, fails=_LOGIN_FAILS[ip])
+
+
+def _reset_fail(ip: str) -> None:
+    """成功登录，清空失败计数。"""
+    with _LOGIN_LOCK:
+        _LOGIN_FAILS.pop(ip, None)
+        _LOGIN_LOCKED.pop(ip, None)
+
+
 @app.post(
     "/api/admin/login",
     response_model=LoginResponse,
     summary="管理员登录",
 )
-def admin_login(req: LoginRequest) -> LoginResponse:
+def admin_login(req: LoginRequest, request: Request) -> LoginResponse:
     """用管理端口令换取访问令牌。"""
-    password = config.admin_password()
-    if not password:
-        raise HTTPException(status_code=503, detail="未配置 ADMIN_PASSWORD")
-    if not _safe_compare(req.password, password):
+    ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(ip)
+
+    password_hash = config.admin_password_hash()
+    password_plain = config.admin_password()
+
+    if not password_hash and not password_plain:
+        raise HTTPException(status_code=503, detail="未配置管理员口令")
+
+    # 优先校验哈希，回退到明文比对
+    valid = False
+    if password_hash:
+        valid = _verify_password(req.password, password_hash)
+    elif password_plain:
+        valid = _safe_compare(req.password, password_plain)
+
+    if not valid:
+        _record_fail(ip)
         raise HTTPException(status_code=401, detail="管理员口令错误")
+
+    _reset_fail(ip)
     token, ttl = _issue_token()
     return LoginResponse(token=token, expires_in=ttl)
 

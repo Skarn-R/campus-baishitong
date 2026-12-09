@@ -101,7 +101,13 @@ def api_base_url() -> str:
 
 # ---- 管理端 ----
 def admin_password() -> str:
+    """明文口令（遗留兼容），新部署应使用 admin_password_hash。"""
     return _get("ADMIN_PASSWORD")
+
+
+def admin_password_hash() -> str:
+    """口令哈希（scrypt），格式 'scrypt:<salt_hex>:<hash_hex>'。"""
+    return _get("ADMIN_PASSWORD_HASH")
 
 
 def admin_token_ttl_seconds() -> int:
