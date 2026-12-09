@@ -49,6 +49,17 @@ def llm_temperature() -> float:
     return _float("LLM_TEMPERATURE", 0.2)
 
 
+# ---- 嵌入模型 ----
+def embedding_provider() -> str:
+    """嵌入实现选择：hash（默认，本地字符哈希）或 bge（本地语义模型）。"""
+    return _get("EMBEDDING_PROVIDER", "hash").lower()
+
+
+def embedding_model() -> str:
+    """bge 模型名（仅 EMBEDDING_PROVIDER=bge 时读取）。"""
+    return _get("EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5")
+
+
 # ---- 检索 ----
 def vector_store_dir() -> Path:
     return Path(_get("VECTOR_STORE_DIR", "data/chroma"))

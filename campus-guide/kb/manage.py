@@ -152,9 +152,10 @@ def _add_vectors(chunks: list[dict[str, Any]]) -> None:
     if collection is None:
         return
     try:
-        from retrieval.embed import LocalHashEmbedder
+        import config as _conf
+        from retrieval.embed import create_embedder
 
-        embedder = LocalHashEmbedder()
+        embedder = create_embedder(_conf.embedding_provider(), _conf.embedding_model())
         for start in range(0, len(active), 100):
             batch = active[start : start + 100]
             collection.add(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import secrets
 import threading
 import time
@@ -42,7 +43,7 @@ from agent.tools import call_tool
 from kb import manage
 from kb import notices as notices_store
 from kb.build_all import build_knowledge_base
-from retrieval.embed import LocalHashEmbedder
+from retrieval.embed import create_embedder
 from retrieval.hybrid import HybridRetriever
 from retrieval.rerank import LocalOverlapReranker
 from retrieval.service import RetrievalService
@@ -241,6 +242,8 @@ class AskResponse(BaseModel):
     answer: str
     citations: list[Citation] = Field(default_factory=list)
     checklist: list[ChecklistItem] = Field(default_factory=list)
+    steps: list[str] = Field(default_factory=list)
+    matter: dict[str, Any] | None = None
     confidence: Confidence
     followups: list[str] = Field(default_factory=list)
     problems: list[CitationProblemOut] = Field(default_factory=list)
@@ -669,7 +672,7 @@ def _build_state() -> dict[str, Any]:
             _log_event(logging.WARNING, "vector_store_unavailable", fallback="bm25_only")
     retriever = HybridRetriever(
         chunks=chunks,
-        embedder=LocalHashEmbedder(),
+        embedder=create_embedder(config.embedding_provider(), config.embedding_model()),
         collection=collection,
         reranker=LocalOverlapReranker(),
         recall_n=config.recall_n(),
@@ -824,6 +827,7 @@ def search(req: SearchRequest) -> SearchResponse:
 _INVALID_ANSWER = "这个我不能帮你处理，请换一个校园事务相关的问题。"
 _CHITCHAT_ANSWER = "你好，我是校园百事通，可以问我报销、校园卡、缓考等校园事务。"
 _REFUSE_ANSWER = "这个我暂时没查到相关规定。建议直接咨询相关部门，或换一个说法再问一次。"
+_CLARIFY_ANSWER = "这个问题我查到的资料不太够，可能换个说法能查到更准的结果。你可以参考下面的建议再问一次。"
 
 
 _RETRIEVAL_MODES = {
@@ -853,7 +857,7 @@ def _build_citations(hits: list[Any]) -> list[Citation]:
 def _plan_ask(
     query: str,
     ablation: str | None = None,
-) -> tuple[str, list[Any], tuple[str, Confidence] | None]:
+) -> tuple[str, list[Any], tuple[str, Confidence] | None, dict[str, Any]]:
     """路由并检索；不需要生成时直接给出答案。
 
     Args:
@@ -861,17 +865,29 @@ def _plan_ask(
         ablation: 评测用消融模式，见 ABLATION_MODES。
 
     Returns:
-        (路由名, 命中的知识块, 提前给出的 (答案, 置信度)；需要生成时为 None)。
+        (路由名, 命中的知识块, 提前给出的 (答案, 置信度), 结构化附加字段)。
+        结构化附加字段含 matter/steps/checklist/followups，需要生成时 early 为 None。
     """
     state = get_state()
     route_name = state["router"].route(query)["route"]
+    extras: dict[str, Any] = {}
     if route_name == "invalid":
-        return route_name, [], (_INVALID_ANSWER, Confidence(level="low", reason="问题不在允许范围内"))
+        return route_name, [], (_INVALID_ANSWER, Confidence(level="low", reason="问题不在允许范围内")), extras
     if route_name == "chitchat":
-        return route_name, [], (_CHITCHAT_ANSWER, Confidence(level="medium", reason="问候或闲聊"))
+        return route_name, [], (_CHITCHAT_ANSWER, Confidence(level="medium", reason="问候或闲聊")), extras
+    # procedure 路由：接通办事向导，把步骤/清单回填结构化卡片
+    if route_name == "procedure":
+        matter = SOP_ENGINE.find(query)
+        if matter:
+            extras["matter"] = {"id": matter["id"], "name": matter["name"], "office": matter["office"]}
+            extras["steps"] = matter["steps"]
+            extras["checklist"] = [
+                {"item": m["item"], "where": m["where"], "done": False}
+                for m in matter["materials"]
+            ]
     if ablation == "no_retrieval":
         # 无检索直答对照组：不查知识库，直接让模型凭通用知识回答
-        return route_name, [], None
+        return route_name, [], None, extras
     hits = state["service"].search(
         query,
         top_k=config.top_k(),
@@ -887,8 +903,22 @@ def _plan_ask(
             hits=len(hits),
             top_score=round(float(top_score), 4),
         )
-        return route_name, [], (_REFUSE_ANSWER, Confidence(level="low", reason="知识库中没有足够依据"))
-    return route_name, hits, None
+        if hits:
+            # 有弱命中但不足：给澄清追问而不是死路拒答
+            titles = []
+            for h in hits:
+                t = h.get("doc_title") or h.get("section_path")
+                if t and t not in titles:
+                    titles.append(t)
+            extras["followups"] = [f"你是想问《{t}》里的具体规定吗？" for t in titles[:3]]
+            return (
+                route_name,
+                [],
+                (_CLARIFY_ANSWER, Confidence(level="low", reason="命中分数不足，建议换个说法")),
+                extras,
+            )
+        return route_name, [], (_REFUSE_ANSWER, Confidence(level="low", reason="知识库中没有足够依据")), extras
+    return route_name, hits, None, extras
 
 
 def _grade(
@@ -903,11 +933,16 @@ def _grade(
     answer = streamed.result["answer"]
     citation_texts = {index: hit["text"] for index, hit in enumerate(hits, 1)}
     problems = get_state()["service"].verify(answer, citation_texts)
-    sentence_count = max(1, len(split_sentences(answer)))
+    sentences = split_sentences(answer)
+    sentence_count = max(1, len(sentences))
+    verifiable = [s for s in sentences if len(re.sub(r"\[\d+\]", "", s).strip()) >= 12]
     if ablation == "no_cite":
         level = "high" if streamed.from_llm and answer.strip() else streamed.result["confidence"]
     elif streamed.from_llm:
         if "没查到" in answer or not cited_indices(answer):
+            level = "low"
+        elif not verifiable:
+            # 没有可校验的事实陈述（极短回答），不能评"高可信"
             level = "low"
         elif not problems:
             level = "high"
@@ -934,11 +969,11 @@ def _sse(event: str, data: Any) -> str:
 
 
 def _ask_stream(query: str, ablation: str | None = None) -> Any:
-    """SSE 事件流：meta → citations → delta* → final（出错时 error）。"""
+    """SSE 事件流：meta → citations → delta* → final（出错時 error）。"""
     started = time.time()
     msg_id = f"m_{uuid.uuid4().hex[:12]}"
     try:
-        route_name, hits, early = _plan_ask(query, ablation)
+        route_name, hits, early, extras = _plan_ask(query, ablation)
         yield _sse("meta", {"msg_id": msg_id, "route": route_name})
         citations = _build_citations(hits)
         problems: list[dict[str, str]] = []
@@ -960,9 +995,11 @@ def _ask_stream(query: str, ablation: str | None = None) -> Any:
             route=route_name,  # type: ignore[arg-type]
             answer=answer,
             citations=citations,
-            checklist=[],
+            checklist=extras.get("checklist", []),
+            steps=extras.get("steps", []),
+            matter=extras.get("matter"),
             confidence=confidence,
-            followups=[],
+            followups=extras.get("followups", []),
             problems=[CitationProblemOut(**item) for item in problems],
             latency_ms=_record_latency(started),
             ablation=ablation,
@@ -970,7 +1007,7 @@ def _ask_stream(query: str, ablation: str | None = None) -> Any:
         yield _sse("final", response.model_dump())
     except Exception as exc:  # noqa: BLE001
         _log_event(logging.ERROR, "ask_stream_failed", ablation=ablation, error=type(exc).__name__)
-        yield _sse("error", {"detail": f"生成失败：{exc}"})
+        yield _sse("error", {"detail": "生成失败，请重试"})
 
 
 @app.post(
@@ -996,7 +1033,7 @@ def ask(req: AskRequest) -> Any:
         )
 
     started = time.time()
-    route_name, hits, early = _plan_ask(query, req.ablation)
+    route_name, hits, early, extras = _plan_ask(query, req.ablation)
     problems: list[dict[str, str]] = []
     if early is not None:
         answer, confidence = early
@@ -1015,9 +1052,11 @@ def ask(req: AskRequest) -> Any:
         route=route_name,  # type: ignore[arg-type]
         answer=answer,
         citations=citations,
-        checklist=[],
+        checklist=extras.get("checklist", []),
+        steps=extras.get("steps", []),
+        matter=extras.get("matter"),
         confidence=confidence,
-        followups=[],
+        followups=extras.get("followups", []),
         problems=[CitationProblemOut(**item) for item in problems],
         latency_ms=_record_latency(started),
         ablation=req.ablation,

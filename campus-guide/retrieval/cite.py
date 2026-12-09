@@ -15,11 +15,42 @@ class CitationProblem(TypedDict):
     reason: str
 
 
+# 数字（含小数）模式；用于金额、时限、电话等编造检查
+_NUM_PATTERN = re.compile(r"\d+(?:\.\d+)?")
+_NOISE_NUMBERS = {"110", "120", "119"}
+
+
+def _normalize_number(raw: str) -> str:
+    """"5.0" 与 "5" 彆为一致。"""
+    try:
+        value = float(raw)
+        if value == int(value):
+            return str(int(value))
+        return str(value)
+    except ValueError:
+        return raw
+
+
+def _extract_numbers(text: str) -> set[str]:
+    return {_normalize_number(m) for m in _NUM_PATTERN.findall(text)}
+
+
+def _numbers_supported(sentence: str, source: str) -> bool:
+    """句子里的数字必须出现在被引块中；被引块没有任何数字时放过。"""
+    nums = {n for n in _extract_numbers(sentence) if n not in _NOISE_NUMBERS}
+    if not nums:
+        return True
+    source_nums = _extract_numbers(source)
+    if not source_nums:
+        return True
+    return bool(nums & source_nums)
+
+
 def verify_citations(
     answer: str,
     citations: dict[int, str],
 ) -> list[CitationProblem]:
-    """校验答案中每句话的引用支撑度。"""
+    """校验答案中每句话的引用支撑度：出处标注、词面重合、数字一致性。"""
     problems: list[CitationProblem] = []
     for sentence in split_sentences(answer):
         plain = re.sub(r"\[\d+\]", "", sentence).strip()
@@ -28,6 +59,11 @@ def verify_citations(
         indexes = [int(value) for value in re.findall(r"\[(\d+)\]", sentence)]
         if not indexes:
             problems.append({"sentence": plain[:80], "reason": "没有标注出处"})
+            continue
+        # 数字一致性：句子里的数字必须能在某个被引块里找到
+        sources = [citations.get(idx, "") for idx in indexes]
+        if any(sources) and not any(_numbers_supported(plain, src) for src in sources if src):
+            problems.append({"sentence": plain[:80], "reason": "支撑不足(数字不符)"})
             continue
         sentence_tokens = set(tokenize(plain))
         if not sentence_tokens:

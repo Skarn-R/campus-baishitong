@@ -52,17 +52,19 @@ def _write_parsed(parsed_dir: Path, doc_id: str, pages: list[dict]) -> None:
 
 def _build_vector_index(chunks: list[dict]) -> str:
     try:
-        from retrieval.embed import LocalHashEmbedder
+        from retrieval.embed import create_embedder
         from retrieval.store import create_chroma_client, reset_collection
     except Exception as exc:  # noqa: BLE001
         return f"跳过：{exc}"
 
     try:
-        client = create_chroma_client(os.environ.get("VECTOR_STORE_DIR", "data/chroma"))
+        import config as _config
+
+        client = create_chroma_client(str(_config.vector_store_dir()))
         collection = reset_collection(client, "chunks")
         if not chunks:
             return "空索引"
-        embedder = LocalHashEmbedder()
+        embedder = create_embedder(_config.embedding_provider(), _config.embedding_model())
         batch_size = 100
         for start in range(0, len(chunks), batch_size):
             batch = chunks[start : start + batch_size]

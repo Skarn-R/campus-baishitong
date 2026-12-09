@@ -11,6 +11,7 @@ import math
 import zlib
 from abc import ABC, abstractmethod
 from collections import Counter
+from typing import Any
 
 from retrieval.text import tokenize
 
@@ -86,17 +87,48 @@ class CloudEmbedder(Embedder):
 
 
 class LocalEmbedder(Embedder):
-    """本地 bge-m3 嵌入实现（预留，当前未启用）。"""
+    """本地 bge 嵌入实现（sentence-transformers）。
 
-    def __init__(self, model_name: str, device: str | None = None) -> None:
-        """保存本地模型配置。"""
+    默认模型 ``BAAI/bge-small-zh-v1.5``（约 100 MB），
+    切换模型或首次使用需联网下载，之后完全离线可用。
+    更换嵌入模型后必须重建向量索引（kb.build_all --mode full）。
+    """
+
+    def __init__(self, model_name: str = "BAAI/bge-small-zh-v1.5") -> None:
+        """懒加载 sentence-transformers 模型。"""
         self.model_name = model_name
-        self.device = device
+        self._model = None
+
+    def _load(self) -> Any:
+        if self._model is None:
+            try:
+                from sentence_transformers import SentenceTransformer  # type: ignore[import]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "bge 嵌入需要 sentence-transformers，请先执行：pip install sentence-transformers>=3.0"
+                ) from exc
+            self._model = SentenceTransformer(self.model_name)
+        return self._model
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
-        """本地 bge 尚未实现。"""
-        raise NotImplementedError("本地 bge 嵌入尚未实现")
+        """批量编码文本为归一化向量。"""
+        return self._load().encode(texts, normalize_embeddings=True).tolist()
 
     def embed_query(self, text: str) -> list[float]:
-        """本地 bge 尚未实现。"""
-        raise NotImplementedError("本地 bge 嵌入尚未实现")
+        """编码单条查询（加查询前缀，提升 bge 检索效果）。"""
+        prefixed = f"为这个句子生成表示以用于检索相关文章：{text}"
+        return self._load().encode([prefixed], normalize_embeddings=True).tolist()[0]
+
+
+def create_embedder(provider: str | None = None, model: str | None = None) -> Embedder:
+    """根据 EMBEDDING_PROVIDER 返回对应的嵌入实现。
+
+    provider:
+        ``hash``（默认）：本地字符 bigram 哈希，无需依赖，可运行基线。
+        ``bge``：本地 sentence-transformers，需 pip install sentence-transformers。
+    """
+    p = (provider or "hash").lower().strip()
+    if p == "bge":
+        m = model or "BAAI/bge-small-zh-v1.5"
+        return LocalEmbedder(m)
+    return LocalHashEmbedder()
