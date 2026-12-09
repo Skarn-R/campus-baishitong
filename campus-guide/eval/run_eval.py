@@ -304,8 +304,8 @@ def _write_report(
             f"- 出处命中：回答引用中包含标准 `doc_id`；答案正确：标准答案分词覆盖率 ≥ {ANSWER_COVERAGE_THRESHOLD}；"
             "拒答正确：回答包含约定的拒答话术；引用校验通过：该题没有校验问题。",
             "- 重复运行可能因大模型采样产生小幅波动。",
-            (f"- ⚠️ 本次有 {meta['degraded_answers']} 条回答在大模型重试后仍降级为抽取式，"
-             "相关指标偏低，建议检查网络或模型额度后重跑。" if meta.get("degraded_answers") else
+            (f"- [WARNING] {meta['degraded_answers']} answers degraded to extractive, "
+             "metrics may be lower. Check network/API quota." if meta.get("degraded_answers") else
              "- 本次所有回答均由大模型生成，未触发抽取式降级。"),
             "",
             "## 二、三组对照",
@@ -548,8 +548,8 @@ def main(argv: list[str] | None = None) -> int:
             )
     degraded = summary.get("run_meta", {}).get("degraded_answers", 0)
     if degraded:
-        print(f"⚠️ 有 {degraded} 条回答在重试后仍降级为抽取式，指标可能偏低。")
-    print(f"结果已写入 {args.out}，报告已写入 {REPORT_PATH}")
+        print(f"[WARNING] {degraded} answers degraded to extractive mode, metrics may be lower.")
+    print(f"Results written to {args.out}, report at {REPORT_PATH}")
     return 0
 
 
