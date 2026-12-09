@@ -178,6 +178,7 @@ class StreamedAnswer:
         self._allow_empty = allow_empty
         self.result: GenerationResult = {"answer": "", "used": [], "confidence": "low"}
         self.from_llm = False
+        self.truncated = False
 
     def __iter__(self):  # noqa: D105
         generator = self._generator
@@ -191,6 +192,7 @@ class StreamedAnswer:
             return
         parts: list[str] = []
         if generator.llm is not None:
+            finished = False
             try:
                 messages = (
                     generator._messages(self._query, self._chunks)
@@ -202,6 +204,7 @@ class StreamedAnswer:
                 ):
                     parts.append(piece)
                     yield piece
+                finished = True
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     '{"event": "llm_failed_fallback", "fallback": "extractive", "error": "%s", "detail": "%s"}',
@@ -209,12 +212,22 @@ class StreamedAnswer:
                     str(exc).replace('"', "'")[:200],
                 )
             answer = "".join(parts).strip()
-            if answer:
+            if finished and answer:
                 self.from_llm = True
                 self.result = {
                     "answer": answer,
                     "used": cited_indices(answer) or [1],
                     "confidence": "medium",
+                }
+                return
+            elif answer:
+                # 断流：有内容但未正常结束，标记为截断、低置信度
+                self.from_llm = True
+                self.truncated = True
+                self.result = {
+                    "answer": answer + "\n\n（回答中断，请重试）",
+                    "used": cited_indices(answer) or [1],
+                    "confidence": "low",
                 }
                 return
         fallback = generator._extractive(self._query, self._chunks)

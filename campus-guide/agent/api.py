@@ -737,9 +737,10 @@ def _task_list() -> list[dict[str, Any]]:
 
 
 def _reload_state() -> None:
+    new_state = _build_state()   # 先在锁外构建，失败不影响在途请求
     with _LOCK:
         _STATE.clear()
-    get_state()
+        _STATE.update(new_state)
 
 
 def _run_ingest_task(task_id: str, path: Path, meta: dict[str, Any]) -> None:
@@ -876,14 +877,15 @@ def _plan_ask(
         top_k=config.top_k(),
         mode=_RETRIEVAL_MODES.get(ablation or ""),
     )
-    if not hits or hits[0]["score"] < config.refuse_score():
+    top_score = max((h["score"] for h in hits), default=0.0)
+    if not hits or top_score < config.refuse_score():
         _log_event(
             logging.WARNING,
             "retrieval_insufficient",
             route=route_name,
             ablation=ablation,
             hits=len(hits),
-            top_score=round(float(hits[0]["score"]), 4) if hits else None,
+            top_score=round(float(top_score), 4),
         )
         return route_name, [], (_REFUSE_ANSWER, Confidence(level="low", reason="知识库中没有足够依据"))
     return route_name, hits, None
@@ -1590,6 +1592,12 @@ def delete_notice(notice_id: str) -> NoticeDeleteResponse:
 # ---------------------------------------------------------------------------
 # 管理端登录
 # ---------------------------------------------------------------------------
+
+def _safe_compare(a: str, b: str) -> bool:
+    """常量时间比较；统一编码为 UTF-8 bytes，避免非 ASCII 口令抛 TypeError。"""
+    return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
 @app.post(
     "/api/admin/login",
     response_model=LoginResponse,
@@ -1600,7 +1608,7 @@ def admin_login(req: LoginRequest) -> LoginResponse:
     password = config.admin_password()
     if not password:
         raise HTTPException(status_code=503, detail="未配置 ADMIN_PASSWORD")
-    if not secrets.compare_digest(req.password, password):
+    if not _safe_compare(req.password, password):
         raise HTTPException(status_code=401, detail="管理员口令错误")
     token, ttl = _issue_token()
     return LoginResponse(token=token, expires_in=ttl)

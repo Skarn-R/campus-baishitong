@@ -70,6 +70,11 @@ def refuse_score() -> float:
     return _float("REFUSE_SCORE", 0.15)
 
 
+def min_chunk_chars() -> int:
+    """切块时的最小字符数；低于此值的块会并入上一块而非静默丢弃。"""
+    return max(1, _int("MIN_CHUNK_CHARS", 12))
+
+
 # ---- 接口 ----
 def api_host() -> str:
     return _get("API_HOST", "127.0.0.1")

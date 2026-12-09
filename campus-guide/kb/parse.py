@@ -73,11 +73,14 @@ def parse_docx(path: Path) -> list[ParsedPage]:
 def parse_pdf(path: Path) -> list[ParsedPage]:
     """解析 PDF，逐页保留页码。"""
     try:
-        import fitz  # PyMuPDF
-    except ImportError as exc:
-        raise RuntimeError("解析 PDF 需要 PyMuPDF，请先 pip install pymupdf") from exc
+        import pymupdf as _pdf_lib  # PyMuPDF >= 2.x
+    except ImportError:
+        try:
+            import fitz as _pdf_lib  # type: ignore[no-redef]  # PyMuPDF 1.x
+        except ImportError as exc:
+            raise RuntimeError("解析 PDF 需要 PyMuPDF，请先 pip install pymupdf") from exc
     try:
-        with fitz.open(path) as document:
+        with _pdf_lib.open(path) as document:
             pages = [
                 {"page": index, "text": page.get_text("text")}
                 for index, page in enumerate(document, 1)

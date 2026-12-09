@@ -10,6 +10,8 @@ from typing import NotRequired, TypedDict
 
 from kb.parse import ParsedPage
 
+import config
+
 
 class DocMeta(TypedDict):
     """文档级元数据。"""
@@ -154,6 +156,25 @@ def _split_units(text: str, chunk_size: int) -> list[str]:
     return units
 
 
+def _make_chunk(meta: DocMeta, section: "Section", text: str, index: int) -> "ChunkMetadata":
+    """统一的块构造函数；status/superseded_by 始终来自文档元数据，不硬编码。"""
+    return {
+        "chunk_id": build_chunk_id(meta["doc_id"], section["page"], index),
+        "doc_id": meta["doc_id"],
+        "doc_title": meta["doc_title"],
+        "section_path": section["section_path"],
+        "page": section["page"],
+        "text": text,
+        "dept": meta["dept"],
+        "effective_date": meta["effective_date"],
+        "status": meta.get("status", "有效"),  # type: ignore[typeddict-item]
+        "superseded_by": meta.get("superseded_by"),  # type: ignore[typeddict-item]
+        "audience": meta["audience"],
+        "source_url": meta["source_url"],
+        "updated_at": date.today().isoformat(),
+    }
+
+
 def chunk_document(
     pages: list[ParsedPage],
     meta: DocMeta,
@@ -168,51 +189,27 @@ def chunk_document(
 
     chunks: list[ChunkMetadata] = []
     index = 0
+    min_chars = config.min_chunk_chars()
     for section in split_sections(pages):
         buffer = ""
         for unit in _split_units(section["text"], chunk_size):
             if buffer and len(buffer) + 1 + len(unit) > chunk_size:
                 text = buffer.strip()
-                if len(text) >= 12:
-                    chunks.append(
-                        {
-                            "chunk_id": build_chunk_id(meta["doc_id"], section["page"], index),
-                            "doc_id": meta["doc_id"],
-                            "doc_title": meta["doc_title"],
-                            "section_path": section["section_path"],
-                            "page": section["page"],
-                            "text": text,
-                            "dept": meta["dept"],
-                            "effective_date": meta["effective_date"],
-                            "status": meta.get("status", "有效"),
-                            "superseded_by": meta.get("superseded_by"),
-                            "audience": meta["audience"],
-                            "source_url": meta["source_url"],
-                            "updated_at": date.today().isoformat(),
-                        }
-                    )
+                if len(text) >= min_chars:
+                    chunks.append(_make_chunk(meta, section, text, index))
                     index += 1
+                elif chunks:
+                    # 短内容并入上一块，不静默丢弃
+                    chunks[-1]["text"] += "\n" + text
                 tail = buffer[-overlap:] if overlap else ""
                 buffer = (tail + "\n" + unit).strip()
             else:
                 buffer = (buffer + "\n" + unit).strip() if buffer else unit
-        if buffer.strip() and len(buffer.strip()) >= 12:
-            chunks.append(
-                {
-                    "chunk_id": build_chunk_id(meta["doc_id"], section["page"], index),
-                    "doc_id": meta["doc_id"],
-                    "doc_title": meta["doc_title"],
-                    "section_path": section["section_path"],
-                    "page": section["page"],
-                    "text": buffer.strip(),
-                    "dept": meta["dept"],
-                    "effective_date": meta["effective_date"],
-                    "status": "有效",
-                    "superseded_by": None,
-                    "audience": meta["audience"],
-                    "source_url": meta["source_url"],
-                    "updated_at": date.today().isoformat(),
-                }
-            )
-            index += 1
+        if buffer.strip():
+            text = buffer.strip()
+            if len(text) >= min_chars:
+                chunks.append(_make_chunk(meta, section, text, index))
+                index += 1
+            elif chunks:
+                chunks[-1]["text"] += "\n" + text
     return chunks
