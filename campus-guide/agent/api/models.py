@@ -1,0 +1,478 @@
+# -*- coding: utf-8 -*-
+"""接口契约模型：全部 Pydantic 请求/响应模型集中定义。
+
+`agent/api/__init__.py` 与各 router 都从这里取模型，因此这里是接口字段的唯一来源；
+改动任何字段都必须同步 `docs/api.md`。
+"""
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+# ---------------------------------------------------------------------------
+# 通用
+# ---------------------------------------------------------------------------
+class HealthResponse(BaseModel):
+    """健康检查响应。"""
+
+    status: Literal["ok"] = "ok"
+    version: str
+
+
+class Citation(BaseModel):
+    """回答中的一条出处。"""
+
+    idx: int
+    chunk_id: str
+    doc_id: str = ""
+    doc_title: str
+    section_path: str
+    page: int | None = None
+    snippet: str
+    source_url: str | None = None
+
+
+class CitationProblemOut(BaseModel):
+    """引用校验发现的一条问题。"""
+
+    sentence: str
+    reason: str
+
+
+class ChecklistItem(BaseModel):
+    """材料清单中的一项。"""
+
+    item: str
+    where: str
+    done: bool = False
+
+
+class Confidence(BaseModel):
+    """答案置信度。"""
+
+    level: Literal["high", "medium", "low"]
+    score: float | None = None
+    reason: str
+
+
+# ---------------------------------------------------------------------------
+# 检索
+# ---------------------------------------------------------------------------
+class SearchFilters(BaseModel):
+    """检索过滤条件。"""
+
+    role: str | None = None
+    dept: str | None = None
+    audience: str | None = None
+
+
+class SearchRequest(BaseModel):
+    """检索请求。"""
+
+    query: str = Field(max_length=500)
+    top_k: int | None = Field(default=None, gt=0, le=20)
+    filters: SearchFilters | None = None
+
+
+class SearchChunk(BaseModel):
+    """检索命中的知识块。"""
+
+    chunk_id: str
+    doc_id: str = ""
+    text: str
+    doc_title: str
+    section_path: str
+    page: int | None = None
+    score: float
+    source_url: str | None = None
+
+
+class SearchResponse(BaseModel):
+    """检索响应。"""
+
+    chunks: list[SearchChunk] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# 问答
+# ---------------------------------------------------------------------------
+class AskUser(BaseModel):
+    """提问者身份。"""
+
+    role: str | None = None
+    college: str | None = None
+
+
+class AskRequest(BaseModel):
+    """问答请求。"""
+
+    query: str = Field(max_length=500)
+    session_id: str | None = None
+    user: AskUser | None = None
+    stream: bool = False
+    ablation: Literal[
+        "vector_only",
+        "bm25_only",
+        "no_rrf",
+        "no_rerank",
+        "no_cite",
+        "no_retrieval",
+    ] | None = None
+
+
+class AskResponse(BaseModel):
+    """问答响应。"""
+
+    msg_id: str
+    route: Literal["qa", "procedure", "chitchat", "invalid"]
+    answer: str
+    citations: list[Citation] = Field(default_factory=list)
+    checklist: list[ChecklistItem] = Field(default_factory=list)
+    steps: list[str] = Field(default_factory=list)
+    matter: dict[str, Any] | None = None
+    confidence: Confidence
+    followups: list[str] = Field(default_factory=list)
+    problems: list[CitationProblemOut] = Field(default_factory=list)
+    latency_ms: int
+    generation_source: Literal["none", "llm", "extractive", "direct"] = "none"
+    ablation: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# 工具、反馈、统计
+# ---------------------------------------------------------------------------
+class ToolResponse(BaseModel):
+    """工具调用响应。"""
+
+    name: str
+    data: dict[str, Any]
+    summary: str
+
+
+class FeedbackRequest(BaseModel):
+    """用户反馈请求。"""
+
+    msg_id: str = Field(min_length=1, max_length=80)
+    rating: Literal["up", "down"]
+    comment: str | None = Field(default=None, max_length=1000)
+
+
+class FeedbackResponse(BaseModel):
+    """用户反馈响应。"""
+
+    ok: bool = True
+
+
+class StatsResponse(BaseModel):
+    """运行状态响应。"""
+
+    docs: int
+    chunks: int
+    built_at: str | None = None
+    llm: bool
+    model: str | None = None
+    avg_latency_ms: int | None = None
+
+
+# ---------------------------------------------------------------------------
+# 知识库管理
+# ---------------------------------------------------------------------------
+class DocInfo(BaseModel):
+    """知识库中的一份文档。"""
+
+    doc_id: str
+    title: str
+    file: str
+    dept: str | None = None
+    pages: int | None = None
+    chunks: int
+    effective_date: str | None = None
+    status: str | None = None
+    original_file: str | None = None
+    audience: list[str] = Field(default_factory=list)
+    superseded_by: str | None = None
+    uploaded_at: str | None = None
+
+
+class DocsResponse(BaseModel):
+    """文档列表响应。"""
+
+    docs: list[DocInfo] = Field(default_factory=list)
+    chunks: int
+    built_at: str | None = None
+    errors: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class UploadResponse(BaseModel):
+    """上传响应。"""
+
+    ok: bool = True
+    task_id: str
+
+
+class IngestRequest(BaseModel):
+    """入库请求。"""
+
+    mode: Literal["full", "incremental"] = "full"
+    dry_run: bool = False
+
+
+class IngestResponse(BaseModel):
+    """入库响应。"""
+
+    ok: bool = True
+    docs: int
+    chunks: int
+
+
+class DocChunk(BaseModel):
+    """文档切块预览。"""
+
+    chunk_id: str
+    page: int | None = None
+    section_path: str = ""
+    text: str
+    status: str = "有效"
+
+
+class DocChunksResponse(BaseModel):
+    """文档切块列表。"""
+
+    doc_id: str
+    chunks: list[DocChunk] = Field(default_factory=list)
+
+
+class DisableResponse(BaseModel):
+    """禁用文档响应。"""
+
+    ok: bool = True
+    doc_id: str
+
+
+class TaskInfo(BaseModel):
+    """入库任务信息。"""
+
+    task_id: str
+    status: str
+    progress: int = 0
+    file: str
+    title: str | None = None
+    message: str | None = None
+    created_at: str
+    finished_at: str | None = None
+
+
+class TaskListResponse(BaseModel):
+    """入库任务列表。"""
+
+    tasks: list[TaskInfo] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# 通知
+# ---------------------------------------------------------------------------
+class NoticeInfo(BaseModel):
+    """一条通知。"""
+
+    notice_id: str
+    title: str
+    content: str
+    dept: str | None = None
+    category: str
+    pinned: bool = False
+    publish_at: str
+    expires_at: str | None = None
+    doc_id: str | None = None
+    doc_title: str | None = None
+    link: str | None = None
+    source: Literal["手动", "自动"] = "手动"
+    state: Literal["上线", "已下线", "已过期"] = "上线"
+
+
+class NoticeListResponse(BaseModel):
+    """通知列表响应。"""
+
+    notices: list[NoticeInfo] = Field(default_factory=list)
+
+
+class NoticeCreateRequest(BaseModel):
+    """发布通知请求。"""
+
+    title: str
+    content: str
+    dept: str | None = None
+    category: str = "其他"
+    pinned: bool = False
+    expires_at: str | None = None
+    doc_id: str | None = None
+    link: str | None = None
+
+
+class NoticeUpdateRequest(BaseModel):
+    """编辑通知请求；只传需要修改的字段。"""
+
+    title: str | None = None
+    content: str | None = None
+    dept: str | None = None
+    category: str | None = None
+    pinned: bool | None = None
+    expires_at: str | None = None
+    doc_id: str | None = None
+    link: str | None = None
+    status: Literal["上线", "已下线"] | None = None
+
+
+class NoticeDeleteResponse(BaseModel):
+    """删除通知响应。"""
+
+    ok: bool = True
+    notice_id: str
+
+
+# ---------------------------------------------------------------------------
+# 办事向导
+# ---------------------------------------------------------------------------
+class MatterListResponse(BaseModel):
+    """办事事项列表。"""
+
+    matters: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SOPStartRequest(BaseModel):
+    """开始办事向导请求。"""
+
+    matter_id: str
+    session_id: str | None = None
+
+
+class SOPStepRequest(BaseModel):
+    """提交槽位回答请求。"""
+
+    session_id: str
+    value: str
+
+
+class SOPResponse(BaseModel):
+    """办事向导回合响应。"""
+
+    session_id: str
+    matter_id: str
+    matter_name: str
+    ask: str | None = None
+    current_slot: str | None = None
+    missing_slots: list[str] = Field(default_factory=list)
+    checklist: list[dict[str, Any]] = Field(default_factory=list)
+    steps: list[str] = Field(default_factory=list)
+    office: str = ""
+    deadline: str = ""
+    done: bool = False
+    status: str = "active"
+    slots: dict[str, str] = Field(default_factory=dict)
+    draft_notice: str
+    message: str = ""
+
+
+# ---------------------------------------------------------------------------
+# 评测汇总
+# ---------------------------------------------------------------------------
+class EvalModeMetric(BaseModel):
+    """某个评测模式的汇总指标。"""
+
+    mode: str
+    label: str
+    questions: int
+    answered: int
+    answer_questions: int = 0
+    refuse_questions: int = 0
+    cite_hit_rate: float
+    answer_correct_rate: float
+    refuse_correct_rate: float
+    citation_pass_rate: float | None
+    avg_latency_ms: int
+    p50_latency_ms: int
+    p95_latency_ms: int = 0
+    request_errors: int = 0
+    degraded_answers: int = 0
+
+
+class EvalSummaryResponse(BaseModel):
+    """评测汇总；本地没有运行结果时 available 为 False。"""
+
+    available: bool
+    generated_at: str | None = None
+    total_questions: int = 0
+    run_meta: dict[str, Any] = Field(default_factory=dict)
+    compare_rag: list[EvalModeMetric] = Field(default_factory=list)
+    compare_recall: list[EvalModeMetric] = Field(default_factory=list)
+    ablation: list[EvalModeMetric] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# 日志管理
+# ---------------------------------------------------------------------------
+class LogFileInfo(BaseModel):
+    """一个按日切分的日志文件。"""
+
+    name: str
+    date: str
+    size_bytes: int
+    lines: int
+
+
+class LogListResponse(BaseModel):
+    """日志文件列表与目录概况。"""
+
+    directory: str
+    retention_days: int
+    total_size_bytes: int
+    file_count: int
+    files: list[LogFileInfo] = Field(default_factory=list)
+
+
+class LogEntry(BaseModel):
+    """一条日志。"""
+
+    ts: str
+    level: str
+    event: str
+    fields: dict[str, Any] = Field(default_factory=dict)
+
+
+class LogContentResponse(BaseModel):
+    """日志内容。"""
+
+    name: str
+    scanned: int
+    returned: int
+    entries: list[LogEntry] = Field(default_factory=list)
+
+
+class LogDeleteResponse(BaseModel):
+    """删除日志响应。"""
+
+    ok: bool = True
+    name: str | None = None
+    deleted: int = 0
+
+
+# ---------------------------------------------------------------------------
+# 管理端安全
+# ---------------------------------------------------------------------------
+class LoginRequest(BaseModel):
+    """管理员登录请求。"""
+
+    password: str
+
+
+class LoginResponse(BaseModel):
+    """管理员登录响应。"""
+
+    token: str
+    expires_in: int
+
+
+class LogoutResponse(BaseModel):
+    """登出响应。"""
+
+    ok: bool = True

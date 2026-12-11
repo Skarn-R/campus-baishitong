@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 “校园百事通”是一个面向桂电南宁研究院师生的 RAG 校园事务智能体，参加“弘毅杯”AI 创新实践大赛。仓库里有两套实现，先分清再动手：
 
-- `campus-guide/` — **当前开发目标**：FastAPI + Streamlit + Chroma 的 RAG 应用。检索问答、管理员认证与知识库管理已实现；办事向导、工具调用、反馈与评测仍待实现。
+- `campus-guide/` — **当前开发目标**：FastAPI + Streamlit + Chroma 的 RAG 应用。检索问答、管理员认证与知识库管理、办事向导、天气工具、反馈、通知、日志管理与评测链路已实现；校历/电话/空教室工具因数据源待确认仍返回 501。办事事项与评测题基于示例资料，需标注为草稿/基线。
 - `app/` — **可运行的旧版 MVP**：零第三方依赖的 Python 标准库 HTTP 服务，BM25 + 字面 TF-IDF 双路召回、DeepSeek 可选、原生 HTML 界面。用它作为行为参考和演示兜底，不要把它当作新架构继续扩展。
 - `prototype/index.html` — 静态设计稿，只能点击切页，没有后端。
 - `_work/` — 生成需求文档与示意图的脚本，不属于运行时。
@@ -109,7 +109,7 @@ python server.py
 web/app.py
     │ HTTP
     ▼
-agent/api.py
+agent/api/            ← 接口层（按业务域拆分的 router 包）
     │
     ▼
 agent/router.py · agent/generate.py · agent/sop/engine.py · agent/tools/
@@ -124,27 +124,27 @@ retrieval/hybrid.py · retrieval/rerank.py · retrieval/cite.py · retrieval/sto
 kb/parse.py · kb/clean.py · kb/chunk.py
 ```
 
-- `eval/run_eval.py` 只允许通过 HTTP 调 `/api/ask`，不得 import 业务模块。
+- `eval/run_eval.py` 只允许通过 HTTP 调 `/api/ask`，不得 import 业务模块。完整评测需确认后端、知识库与模型可用；限量或连接失败的报告仅作诊断，不可当作性能结论。
 - `web/` 只通过 HTTP 访问后端。
 
 关键约定：
 
-- `agent/api.py` 是接口契约的唯一来源，Pydantic 请求/响应模型与路由都在这里；改动字段必须同步 `docs/api.md`。
-- `campus-guide/config.py` 是配置的唯一入口：导入时加载 `.env`，读取函数在调用时读 `os.environ`（便于测试 monkeypatch）。`TOP_K`、`RECALL_N`、`RRF_K`、`REFUSE_SCORE`、`LLM_TEMPERATURE`、路径与日志级别都从这里取，不要在各模块直接 `os.environ.get`。
-- 26 个 API 路径（健康检查、问答检索、管理认证、知识库管理、办事向导、工具、通知、反馈、评测汇总）；`/api/feedback` 已实现，`/api/tools/weather` 接入 Open-Meteo，`calendar`/`contact`/`classroom` 因数据源待确认仍返回 501。
+- `agent/api/` 是接口契约的唯一来源：`models.py` 定义全部 Pydantic 请求/响应模型，`routers/` 下按业务域拆分 10 个模块（ops / search / ask / sop / tools / kb / notices / auth / logs / eval），`common.py` 放运行时状态与入库任务，`security.py` 放认证，`ask_flow.py` 放问答流程编排；改动字段必须同步 `docs/api.md`。当前 25 个唯一路径 / 29 个操作，`tests/test_api_routers.py` 会锁定这一数量。
+- `campus-guide/config.py` 是配置的唯一入口：导入时加载 `.env`，读取函数在调用时读 `os.environ`（便于测试 monkeypatch）。`TOP_K`、`RECALL_N`、`RRF_K`、`REFUSE_SCORE`、`LLM_TEMPERATURE`、路径与日志级别都从这里取，不要在各模块直接 `os.environ.get`；前端也通过 `config.api_base_url()` 取后端地址。
+- 25 个唯一路径 / 29 个操作（健康检查、问答检索、管理认证、知识库管理、办事向导、工具、通知、反馈、评测汇总与日志管理）；`/api/feedback` 已实现，`/api/tools/weather` 接入 Open-Meteo，`calendar`/`contact`/`classroom` 因数据源待确认仍返回 501。
 - `kb/chunk.py` 定义 13 字段 `ChunkMetadata`，是知识库、检索、引用、评测共用的数据结构。
 - `retrieval/store.py` 是 Chroma 的唯一入口：加载 `campus-guide/.env`、创建 `PersistentClient`、关闭匿名遥测，默认目录 `data/chroma`。Chroma 为嵌入式使用，不需要单独启动服务。
-- `retrieval/embed.py` 当前使用 `LocalHashEmbedder`（字符 bigram 哈希到 512 维），`retrieval/rerank.py` 使用 `LocalOverlapReranker` 词面打分；二者是可运行基线，不是语义模型，后续可替换为 bge 或云 API。
-- 管理认证：`.env` 的 `ADMIN_PASSWORD`；`POST /api/admin/login` 签发内存 token（默认 8 小时），上传/入库/任务/切块/禁用校验 `X-Admin-Token`。
+- `retrieval/embed.py` 默认使用 `LocalHashEmbedder`（字符 bigram 哈希到 512 维），也支持 `EMBEDDING_PROVIDER=bge` 使用本地 sentence-transformers 模型；`retrieval/rerank.py` 使用 `LocalOverlapReranker` 词面打分，不是语义 cross-encoder。切换嵌入模型后须全量重建向量索引。
+- 管理认证：`.env` 支持 `ADMIN_PASSWORD` 明文兼容值与登录时优先使用的 scrypt `ADMIN_PASSWORD_HASH`；`POST /api/admin/login` 签发内存 token（默认 8 小时）。当前受保护接口要求 `ADMIN_PASSWORD` 或 `ADMIN_PASSWORD_HASH` 至少配置一个，可仅配置哈希部署。问答每 IP 令牌桶为 20 次/分钟；登录同 IP 失败 10 次锁定 15 分钟，均为代码固定值。
 - 知识库管理：上传要求 `dept` 与 `effective_date`，后台线程异步入库；同标题且新日期更晚时旧版标记“已被替代”；禁用只标记“已失效”并从检索排除，不物理删除。
-- `web/app.py` 主界面三页：对话、办事向导、管理后台；进入管理后台后左侧栏切换为后台导航（概览 / 知识库管理 / 通知管理 / 入库任务 / 评测看板），并提供“返回主界面”。主界面导航下方显示「最近通知」；默认空态调用真实 HTTP，左侧「演示模式」使用 `web/demo_data.py` 的本地示例数据。
-- 流式问答：`/api/ask` 传 `stream=true` 返回 SSE（meta → citations → delta* → final → 出错为 error）；模型只输出带 `[n]` 的纯文本，置信度由 `agent/api.py` 的 `_grade` 按引用校验计算；`stream=false` 保持完整 JSON，评测使用。前端 `web/app.py` 用单一固定占位符逐步 `st.empty().text()`，避免 `st.write_stream` 动态 Markdown 子树造成 React `removeChild` 错误。
+- `web/app.py` 主界面三页：对话、办事向导、管理后台；进入管理后台后左侧栏切换为后台导航（概览 / 知识库管理 / 通知管理 / 入库任务 / 评测看板 / 日志管理），并提供“返回主界面”。主界面导航下方显示「最近通知」；默认空态调用真实 HTTP，左侧「演示模式」使用 `web/demo_data.py` 的本地示例数据。
+- 流式问答：`/api/ask` 传 `stream=true` 返回 SSE（meta → citations → delta* → final → 出错为 error）；模型只输出带 `[n]` 的纯文本，置信度由 `agent/api/ask_flow.py` 的 `grade()` 按引用校验计算；`stream=false` 保持完整 JSON，评测使用。前端 `web/app.py` 用单一固定占位符逐步 `st.empty().text()`，避免 `st.write_stream` 动态 Markdown 子树造成 React `removeChild` 错误。
 - 办事向导：`agent/sop/matters/*.yaml` 当前基于旧版 `app/data/matters.json` 示例，必须向用户标注“草稿、非正式规定”；缺少正式资料的地点、电话、标准不得猜。接口 `/api/matters`、`/api/sop/start`、`/api/sop/{session_id}/step`、`/api/sop/{session_id}/cancel`；会话以内存保存，支持逐槽追问、上一步、重来、取消/换话题。
 - 工具与反馈：`GET /api/tools/weather?city=...` 用 Open-Meteo 当天预报，网络错误结构化降级；城市必填、不默认为校区。calendar/contact/classroom 数据源未确认，仍 501。`/api/feedback` 写入 `data/feedback.jsonl`（忽略），同 msg_id 覆盖最新，不采集身份/IP。
 - 通知：`kb/notices.py` 存 `data/notices.json`（已忽略）；`kb/manage.py` 在入库/替代/禁用时调用 `add_auto_notice`；接口 `GET /api/notices`（公开）与 `/api/admin/notices`（增删改，需令牌）。
 - 一次 `/api/ask` 的目标链路：意图路由（qa/procedure/chitchat/invalid）→ 检索 → 生成 → 逐句引用校验 → 三档置信度/拒答 → 结构化回答卡片。
-- 评测用消融：`/api/ask` 可选 `ablation`（vector_only / bm25_only / no_rrf / no_rerank / no_cite / no_retrieval），默认 null 行为不变；检索模式在 `retrieval/hybrid.py` 的 `SEARCH_MODES`，`score` 始终是重排分数（用于拒答阈值），但只有默认模式用它排序。
-- 日志：`agent/logging_setup.py` 统一配置。控制台输出可读文本；文件按日写入 `logs/app-YYYY-MM-DD.log`（JSON Lines），保留 `LOG_RETENTION_DAYS`（默认 14）天自动清理；`LOG_DIR`/`LOG_LEVEL` 由 `.env` 控制。访问日志中间件在 `agent/api.py`，不含问题原文与 IP；检索不足、模型失败、天气降级、向量库不可用各写 warn。管理端接口 `/api/admin/logs`（列表/内容/删除/清空）需 `X-Admin-Token`，后台第 6 个模块“日志管理”消费这些接口；访问日志中间件跳过 `/api/admin/logs*`，避免删除日志的请求把文件重建。
+- 评测用消融：`/api/ask` 可选 `ablation`（vector_only / bm25_only / no_rrf / no_rerank / no_cite / no_retrieval），默认 null 行为不变；检索模式在 `retrieval/hybrid.py` 的 `SEARCH_MODES`，`score` 始终是重排分数（用于拒答阈值），但只有默认模式用它排序。评测结果及口径见 `campus-guide/eval/report.md`；当知识块非空而 Chroma 集合为空时，应全量重建向量索引并重启后端后再评测。最近跨文档实现按明确的协调连接词拆分子问题，分别检索后合并有依据的结果；`ask_retrieval_timing` 与 `ask_phase_timing` 只记录阶段耗时及计数，不记录问题原文。
+- 日志：`agent/logging_setup.py` 统一配置。控制台输出可读文本；文件按日写入 `logs/app-YYYY-MM-DD.log`（JSON Lines），保留 `LOG_RETENTION_DAYS`（默认 14）天自动清理；`LOG_DIR`/`LOG_LEVEL` 由 `.env` 控制。访问日志中间件在 `agent/api/__init__.py`，不含问题原文与 IP；检索不足、模型失败、天气降级、向量库不可用各写 warn。管理端接口 `/api/admin/logs`（列表/内容/删除/清空）需 `X-Admin-Token`，后台第 6 个模块“日志管理”消费这些接口；访问日志中间件跳过 `/api/admin/logs*`，避免删除日志的请求把文件重建。
 - 评测：`data/eval/questions.csv`（30 题基线，列为 question_id/question/answer/source_doc_id/source_page/question_type/allow_refuse/difficulty/matter_id）；`eval/run_eval.py` 只走 HTTP，支持 `--mode compare|ablation`、`--limit`、`--only-mode`；产物在 `eval/results/`（忽略），并自动生成 `eval/report.md`。`GET /api/eval/summary` 读取 `eval/results/summary.json`，缺失时 `available=false`。
 - 数据流：`data/raw` → 解析（保留页码）→ 清洗 → 切块（400—600 字、重叠 80 字）→ Chroma + BM25 → 检索 → 编排。
 

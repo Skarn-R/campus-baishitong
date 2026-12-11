@@ -127,7 +127,7 @@ def _collection() -> Any:
     try:
         from retrieval.store import create_chroma_client, get_or_create_collection
 
-        client = create_chroma_client(os.environ.get("VECTOR_STORE_DIR", "data/chroma"))
+        client = create_chroma_client(config.vector_store_dir())
         return get_or_create_collection(client, "chunks")
     except Exception:  # noqa: BLE001
         return None

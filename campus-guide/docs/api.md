@@ -6,6 +6,21 @@
 `/api/tools/{name}` 与 `/api/feedback` 已实现（weather 接入 Open-Meteo；calendar/contact/classroom 因数据源待确认仍返回 `501`）。
 请求与响应字段在此冻结；实现阶段不得擅自增删字段。
 
+共 25 个唯一路径 / 29 个操作。代码按业务域拆分在 `agent/api/routers/` 下（下表「路由模块」列），字段定义统一在 `agent/api/models.py`；`tests/test_api_routers.py` 会锁定路径与操作总数。
+
+| 路由模块 | 业务域 | 本章节 |
+|---|---|---|
+| `routers/search.py` | 检索 | 1 |
+| `routers/ask.py` | 问答 | 2 |
+| `routers/tools.py` | 工具 | 3 |
+| `routers/ops.py` | 运维 | 4、5、10 |
+| `routers/kb.py` | 知识库管理 | 6、7、8、12、13、14、15 |
+| `routers/auth.py` | 管理认证 | 9、11 |
+| `routers/notices.py` | 通知 | 16—20 |
+| `routers/sop.py` | 办事向导 | 21 |
+| `routers/eval.py` | 评测 | 22 |
+| `routers/logs.py` | 日志管理 | 23—26 |
+
 ## 通用约定
 
 - Base URL：`http://127.0.0.1:8000`
@@ -57,7 +72,7 @@
 | `session_id` | string | 否 | 多轮会话标识 |
 | `user` | object | 否 | `{role, college}` |
 | `stream` | bool | 否 | 是否流式返回；默认 false |
-| `ablation` | enum \| null | 否 | 评测用消融模式：`vector_only` / `bm25_only` / `no_rrf` / `no_rerank` / `no_cite` / `no_retrieval`；默认 null 即完整系统 |
+| `ablation` | enum \| null | 否 | 评测用消融模式：`vector_only` / `bm25_only` / `no_rrf` / `no_rerank` / `no_cite` / `no_retrieval`；`no_cite` 使用不要求行内引用的提示词并跳过引用校验；默认 null 即完整系统 |
 
 响应字段：
 
@@ -72,10 +87,11 @@
 | `followups[]` | array | 追问建议 |
 | `problems[]` | array | 引用校验问题，`{sentence, reason}`；无问题时为空 |
 | `latency_ms` | int | 服务端耗时 |
+| `generation_source` | enum | `llm`、`extractive`、`direct` 或 `none`；显式标记模型生成、抽取式兜底、无检索直答或未调用生成器 |
 | `ablation` | string \| null | 本次请求的消融模式 |
 
 错误：`400`（query 为空）；正常返回 `200`。未配置 DeepSeek Key 时自动走抽取式回答；
-检索最高分低于 `REFUSE_SCORE`（默认 0.15）时返回拒答，`citations` 为空。
+检索无命中或最高分低于 `REFUSE_SCORE`（默认 0.15）时，回答会说明暂未查到相关规定，`citations` 为空；有弱命中时还会通过 `followups` 提供澄清建议。
 
 置信度由后端按引用校验计算，不再由模型自评：模型回答没有 `[n]` 或含“没查到”为 `low`；
 无校验问题为 `high`；问题句不超过一半为 `medium`；否则 `low`。抽取式回答沿用抽取式给出的档位。
@@ -155,7 +171,7 @@
 ## 9. `POST /api/admin/login` · 横切·安全
 
 请求：`{password}`。响应：`{token, expires_in}`。
-错误：`401`（口令错误）、`503`（未配置 `ADMIN_PASSWORD`）。
+错误：`401`（口令错误）、`503`（未配置管理员口令）。登录优先校验 `ADMIN_PASSWORD_HASH`，否则使用 `ADMIN_PASSWORD`；管理接口要求至少配置其中一个。
 
 ## 10. `GET /api/health` · 横切·评测运维
 
@@ -195,10 +211,6 @@
 
 把文档标记为“已失效”，从检索中排除，不物理删除原文。
 响应：`{ok, doc_id}`。错误：`401`、`404`、`503`。
-
-## 21. `GET /api/matters`、`POST /api/sop/start`、`POST /api/sop/{session_id}/step`、`POST /api/sop/{session_id}/cancel` · 办事向导
-
-事项列表返回三个 YAML 事项。`/api/sop/start` 请求 `{matter_id, session_id?}`，返回 `SOPResponse`（新建/复用 session_id、当前问题、缺失槽位、草稿提示）。step 请求 `{session_id, value}`；输入“上一步”回退，输入“重来”重置，输入“取消/退出”或“换话题”终止。完成后返回 steps、checklist、office、deadline。会话暂存内存，服务重启后清空。事项文件基于旧版项目示例资料，明确标注草稿，不构成正式校规。
 
 ## 16. `GET /api/notices` · 通知（对外）
 
@@ -240,6 +252,10 @@
 
 通知数据存于 `data/notices.json`（不提交 Git）。
 
+## 21. `GET /api/matters`、`POST /api/sop/start`、`POST /api/sop/{session_id}/step`、`POST /api/sop/{session_id}/cancel` · 办事向导
+
+事项列表返回三个 YAML 事项。`/api/sop/start` 请求 `{matter_id, session_id?}`，返回 `SOPResponse`（新建/复用 session_id、当前问题、缺失槽位、草稿提示）。step 请求 `{session_id, value}`；输入“上一步”回退，输入“重来”重置，输入“取消/退出”或“换话题”终止。完成后返回 steps、checklist、office、deadline。会话暂存内存，服务重启后清空。事项文件基于旧版项目示例资料，明确标注草稿，不构成正式校规。
+
 ## 22. `GET /api/eval/summary` · 横切·评测运维
 
 读取 `eval/results/summary.json`（由 `eval/run_eval.py` 生成）。文件不存在时仍返回 200，
@@ -247,7 +263,7 @@
 `compare_rag[]`、`compare_recall[]`、`ablation[]`；每组指标含 `mode`、`label`、
 `questions`、`answered`、`answer_questions`、`refuse_questions`、`cite_hit_rate`、
 `answer_correct_rate`、`refuse_correct_rate`、`citation_pass_rate`、`avg_latency_ms`、
-`p50_latency_ms`。没有对应题型的比率不作为结论（看板显示 `—`）。
+`p50_latency_ms`、`p95_latency_ms`、`request_errors`、`degraded_answers`。`citation_pass_rate` 在 `no_cite` 无引用要求组为 `null`；错误请求不计入质量率和延迟，降级数只统计成功响应。没有对应题型的比率不作为结论（看板显示 `—`）。
 
 ## 23. `GET /api/admin/logs` · 日志（管理）
 

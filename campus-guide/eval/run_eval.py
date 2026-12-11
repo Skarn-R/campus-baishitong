@@ -30,7 +30,7 @@ ANSWER_COVERAGE_THRESHOLD = 0.6
 MODE_LABELS: dict[str | None, str] = {
     None: "完整系统",
     "no_retrieval": "无检索直答",
-    "no_cite": "有材料无引用",
+    "no_cite": "无引用要求",
     "vector_only": "仅向量召回",
     "bm25_only": "仅BM25召回",
     "no_rrf": "关闭RRF",
@@ -53,12 +53,16 @@ def _load_questions(path: Path) -> list[dict[str, str]]:
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.DictReader(handle))
     required = {
-        "question_id", "question", "answer", "source_doc_id",
+        "question_id", "question", "answer", "answer_points", "source_doc_id",
         "source_page", "question_type", "allow_refuse", "difficulty", "matter_id",
     }
     missing = required - set(rows[0].keys() if rows else [])
     if missing:
         raise ValueError(f"评测集缺少列：{', '.join(sorted(missing))}")
+    for row in rows:
+        points = [point.strip() for point in row.get("answer_points", "").split("|") if point.strip()]
+        if row.get("allow_refuse", "").strip().lower() != "true" and not points:
+            raise ValueError(f"题目 {row.get('question_id', '')} 缺少答案要点")
     return rows
 
 
@@ -74,12 +78,21 @@ def _tokens(text: str) -> set[str]:
 
 
 def answer_coverage(standard: str, answer: str) -> float:
-    """标准答案要点在回答中的覆盖比例。"""
+    """旧版词项覆盖率，仅供兼容性对照。"""
     standard_tokens = _tokens(standard)
     if not standard_tokens:
         return 0.0
     answer_tokens = _tokens(answer)
     return len(standard_tokens & answer_tokens) / len(standard_tokens)
+
+
+def answer_point_coverage(points: str, answer: str) -> tuple[int, int, float]:
+    """计算逐个答案要点的覆盖率；全部要点命中才判为达标。"""
+    required = [point.strip() for point in points.split("|") if point.strip()]
+    if not required:
+        return 0, 0, 0.0
+    covered = sum(answer_coverage(point, answer) >= ANSWER_COVERAGE_THRESHOLD for point in required)
+    return covered, len(required), covered / len(required)
 
 
 REFUSE_MARKER = "没查到相关规定"
@@ -96,15 +109,12 @@ def _is_refused(body: dict[str, Any]) -> bool:
 
 
 def _looks_degraded(body: dict[str, Any], mode: str | None) -> bool:
-    """判断回答是否走了抽取式兜底（大模型调用失败）。
-
-    仅用于评测：抽取式模板有明显前缀；`no_retrieval` 组没有材料，
-    兜底只会返回拒答话术，同样视为降级。
-    """
+    """优先使用接口标记的生成来源；旧版接口才按回答模板识别。"""
+    source = body.get("generation_source")
+    if source:
+        return source == "extractive"
     answer = body.get("answer") or ""
-    if any(answer.startswith(marker) for marker in EXTRACTIVE_MARKERS):
-        return True
-    return mode == "no_retrieval" and REFUSE_MARKER in answer
+    return any(answer.startswith(marker) for marker in EXTRACTIVE_MARKERS)
 
 
 def _ask(
@@ -119,25 +129,49 @@ def _ask(
     if mode:
         payload["ablation"] = mode
     last: dict[str, Any] = {}
+    overall_started = time.perf_counter()
     for attempt in range(retries + 1):
         started = time.perf_counter()
+        retryable = False
+        wait = retry_wait * (2 ** attempt)
         try:
             response = client.post(f"{api_base}/api/ask", json=payload)
             latency = int((time.perf_counter() - started) * 1000)
             if response.status_code != 200:
-                last = {"error": f"HTTP {response.status_code}", "latency_ms": latency}
+                last = {
+                    "error": f"HTTP {response.status_code}",
+                    "latency_ms": latency,
+                    "status_code": response.status_code,
+                }
+                retryable = response.status_code == 429 or response.status_code >= 500
+                retry_after = getattr(response, "headers", {}).get("Retry-After")
+                if response.status_code == 429 and retry_after:
+                    try:
+                        wait = min(30.0, max(0.0, float(retry_after)))
+                    except ValueError:
+                        pass
             else:
                 body = response.json()
-                body["latency_ms"] = body.get("latency_ms") or latency
+                body["server_latency_ms"] = body.get("latency_ms") or latency
+                body["latency_ms"] = int((time.perf_counter() - overall_started) * 1000)
                 if not _looks_degraded(body, mode):
+                    body["retries_attempted"] = attempt
                     return body
                 last = body
                 last["degraded"] = True
+                retryable = True
         except (httpx.HTTPError, ValueError) as exc:
-            last = {"error": f"{type(exc).__name__}: {exc}", "latency_ms": int((time.perf_counter() - started) * 1000)}
-        if attempt < retries:
-            time.sleep(retry_wait)
-    last.setdefault("degraded", True)
+            last = {
+                "error": f"{type(exc).__name__}: {exc}",
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+            }
+            retryable = True
+        if attempt < retries and retryable:
+            time.sleep(wait)
+        else:
+            break
+    last["latency_ms"] = int((time.perf_counter() - overall_started) * 1000)
+    last["retries_attempted"] = min(retries, attempt)
     return last
 
 
@@ -149,38 +183,50 @@ def _mode_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "answer_questions": 0, "refuse_questions": 0,
             "cite_hit_rate": 0.0, "answer_correct_rate": 0.0,
             "refuse_correct_rate": 0.0, "citation_pass_rate": 0.0,
-            "avg_latency_ms": 0, "p50_latency_ms": 0,
+            "avg_latency_ms": 0, "p50_latency_ms": 0, "p95_latency_ms": 0,
+            "request_errors": 0, "degraded_answers": 0,
         }
-    cite_rows = [row for row in rows if row["source_doc_id"]]
+    valid_rows = [row for row in rows if not row.get("error")]
+    cite_rows = [row for row in valid_rows if row["source_doc_id"]]
     cite_hits = [
         row for row in cite_rows
         if any(citation.get("doc_id") == row["source_doc_id"] for citation in row.get("citations", []))
     ]
-    answer_rows = [row for row in rows if not row["is_refuse"]]
-    answer_correct = [row for row in answer_rows if row["coverage"] >= ANSWER_COVERAGE_THRESHOLD]
-    refuse_rows = [row for row in rows if row["is_refuse"]]
+    answer_rows = [row for row in valid_rows if not row["is_refuse"]]
+    answer_correct = [
+        row for row in answer_rows
+        if row["points_required"] > 0 and row["points_covered"] == row["points_required"]
+    ]
+    refuse_rows = [row for row in valid_rows if row["is_refuse"]]
     refuse_correct = [row for row in refuse_rows if row["refused"]]
-    no_problems = [row for row in rows if not row.get("problems")]
-    latencies = [row["latency_ms"] for row in rows if row.get("latency_ms")]
+    no_problems = [row for row in valid_rows if not row.get("problems")]
+    latencies = [row["latency_ms"] for row in valid_rows if row.get("latency_ms")]
+    citation_pass_rate = None if rows[0]["mode"] == "no_cite" else (
+        round(len(no_problems) / len(valid_rows), 4) if valid_rows else 0.0
+    )
     return {
         "questions": total,
-        "answered": sum(1 for row in rows if not row["refused"]),
+        "answered": sum(1 for row in valid_rows if not row["refused"]),
         "answer_questions": len(answer_rows),
         "refuse_questions": len(refuse_rows),
         "cite_hit_rate": round(len(cite_hits) / len(cite_rows), 4) if cite_rows else 0.0,
         "answer_correct_rate": round(len(answer_correct) / len(answer_rows), 4) if answer_rows else 0.0,
         "refuse_correct_rate": round(len(refuse_correct) / len(refuse_rows), 4) if refuse_rows else 0.0,
-        "citation_pass_rate": round(len(no_problems) / total, 4),
+        "citation_pass_rate": citation_pass_rate,
         "avg_latency_ms": int(statistics.mean(latencies)) if latencies else 0,
         "p50_latency_ms": int(statistics.median(latencies)) if latencies else 0,
+        "p95_latency_ms": sorted(latencies)[min(len(latencies) - 1, int(0.95 * len(latencies)))] if latencies else 0,
+        "request_errors": sum(1 for row in rows if row.get("error")),
+        "degraded_answers": sum(1 for row in rows if row.get("degraded") and not row.get("error")),
     }
 
 
 def _write_per_question(path: Path, rows: list[dict[str, Any]]) -> None:
     columns = [
         "mode", "question_id", "question_type", "difficulty", "question",
-        "answer", "standard_answer", "coverage", "cite_hit", "refused",
-        "confidence", "citation_count", "problem_count", "latency_ms", "degraded", "error",
+        "answer", "standard_answer", "points_covered", "points_required", "point_coverage",
+        "cite_hit", "refused", "confidence", "citation_count", "problem_count",
+        "latency_ms", "retries_attempted", "generation_source", "degraded", "error",
     ]
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
@@ -194,30 +240,39 @@ def _write_per_question(path: Path, rows: list[dict[str, Any]]) -> None:
                 "question": row["question"],
                 "answer": (row.get("answer") or "").replace("\n", " "),
                 "standard_answer": row["standard_answer"],
-                "coverage": f"{row['coverage']:.2f}",
+                "points_covered": row["points_covered"],
+                "points_required": row["points_required"],
+                "point_coverage": f"{row['point_coverage']:.2f}",
                 "cite_hit": "1" if row["cite_hit"] else "0",
                 "refused": "1" if row["refused"] else "0",
                 "confidence": row.get("confidence", ""),
                 "citation_count": len(row.get("citations", [])),
                 "problem_count": len(row.get("problems", [])),
                 "latency_ms": row.get("latency_ms", 0),
+                "retries_attempted": row.get("retries_attempted", 0),
+                "generation_source": row.get("generation_source", ""),
                 "degraded": "1" if row.get("degraded") else "0",
                 "error": row.get("error", ""),
             })
 
 
 def _table(metrics: list[dict[str, Any]]) -> str:
+    """生成统一格式的指标表；列顺序与 `eval/report.md` 保持一致。"""
     lines = [
-        "| 组别 | 题数 | 出处命中率 | 答案正确率 | 拒答正确率 | 引用校验通过率 | 平均延迟 |",
-        "|---|---|---|---|---|---|---|",
+        "| 组别 | 题数 | 出处命中率 | 要点达标率 | 拒答正确率 | 引用校验通过率 | 平均延迟 | p95延迟 | 请求错误 | 降级回答 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for item in metrics:
         answer_rate = f"{item['answer_correct_rate']:.2%}" if item.get("answer_questions") else "—"
         refuse_rate = f"{item['refuse_correct_rate']:.2%}" if item.get("refuse_questions") else "—"
+        citation_rate = f"{item['citation_pass_rate']:.2%}" if item.get("citation_pass_rate") is not None else "—"
+        p95 = item.get("p95_latency_ms")
+        p95_text = f"{p95} ms" if p95 else "—"
         lines.append(
             f"| {item['label']} | {item['questions']} | {item['cite_hit_rate']:.2%} | "
             f"{answer_rate} | {refuse_rate} | "
-            f"{item['citation_pass_rate']:.2%} | {item['avg_latency_ms']} ms |"
+            f"{citation_rate} | {item['avg_latency_ms']} ms | {p95_text} | "
+            f"{item['request_errors']} | {item['degraded_answers']} |"
         )
     return "\n".join(lines)
 
@@ -225,19 +280,29 @@ def _table(metrics: list[dict[str, Any]]) -> str:
 def _failure_lines(rows: list[dict[str, Any]], limit: int = 10) -> str:
     failures = [
         row for row in rows
-        if row["mode"] is None and (row.get("error") or (not row["is_refuse"] and row["coverage"] < ANSWER_COVERAGE_THRESHOLD) or (row["is_refuse"] and not row["refused"]))
+        if row["mode"] is None and (
+            row.get("error")
+            or (row["is_refuse"] and not row["refused"])
+            or (not row["is_refuse"] and row["refused"])
+            or (not row["is_refuse"] and row["points_covered"] < row["points_required"])
+        )
     ]
     if not failures:
         return "完整系统组没有失败案例。"
-    lines = ["| 题目 | 类型 | 覆盖率 | 失败原因 |", "|---|---|---|---|"]
+    lines = ["| 题目 | 类型 | 要点覆盖 | 失败原因 |", "|---|---|---:|---|"]
     for row in failures[:limit]:
         if row.get("error"):
             reason = f"请求失败：{row['error']}"
-        elif row["is_refuse"]:
+        elif row["is_refuse"] and not row["refused"]:
             reason = "应拒答但给出了回答"
+        elif row["refused"]:
+            reason = "有依据题被拒答"
         else:
-            reason = "答案要点覆盖不足"
-        lines.append(f"| {row['question']} | {row['question_type']} | {row['coverage']:.2f} | {reason} |")
+            reason = "答案要点未全部覆盖"
+        lines.append(
+            f"| {row['question']} | {row['question_type']} | "
+            f"{row['points_covered']}/{row['points_required']} | {reason} |"
+        )
     return "\n".join(lines)
 
 
@@ -254,6 +319,21 @@ def _display_path(path_value: str) -> str:
         return str(path)
 
 
+def _notes_section() -> str:
+    """报告末尾的口径说明与限制，随脚本一起生成，避免手工追加。"""
+    return "\n".join([
+        "## 六、口径与限制",
+        "",
+        "- 本报告全部内容由脚本生成；如需补充人工分析，请另建文件，不要直接改写本报告。",
+        "- 指标为规则判定：答案要点按题库人工标注的原子要点逐项计算，词项覆盖率 ≥ 0.6 记为命中；"
+        "引用校验通过率在无引用要求组（no_cite）不计算。",
+        "- 降级判定基于回答文本特征，不等同于确认模型服务故障；排查时应结合 `logs/app-*.log` 中的"
+        "`llm_failed_fallback` 与 `ask_phase_timing` 事件。",
+        "- 限定题量、连接失败或大规模降级时，本报告只能作为诊断材料，不能当作正式性能基线。",
+        "",
+    ])
+
+
 def _write_report(
     path: Path,
     metrics: dict[str, list[dict[str, Any]]],
@@ -267,7 +347,7 @@ def _write_report(
     if full and no_retrieval:
         diff = (full["answer_correct_rate"] - no_retrieval["answer_correct_rate"]) * 100
         conclusion.append(
-            f"完整系统答案正确率为 {_pct(full['answer_correct_rate'])}%，"
+            f"完整系统答案要点达标率为 {_pct(full['answer_correct_rate'])}%，"
             f"无检索直答为 {_pct(no_retrieval['answer_correct_rate'])}%，"
             f"{'高出' if diff >= 0 else '低了'} {abs(diff):.1f} 个百分点。"
         )
@@ -277,8 +357,8 @@ def _write_report(
         )
     if full and no_cite:
         conclusion.append(
-            f"关闭引用校验后引用校验通过率为 {_pct(no_cite['citation_pass_rate'])}%，"
-            f"完整系统为 {_pct(full['citation_pass_rate'])}%。"
+            f"无引用要求组答案要点达标率为 {_pct(no_cite['answer_correct_rate'])}%；"
+            "该组不计算引用校验通过率。"
         )
     conclusion.append(
         f"本批评测共 {meta['question_count']} 题，"
@@ -300,17 +380,15 @@ def _write_report(
             f"procedure {meta['type_counts'].get('procedure', 0)}、"
             f"refuse {meta['type_counts'].get('refuse', 0)}）。",
             f"- 后端：`{meta['api_base']}`，知识库 {meta.get('docs', '—')} 篇 / {meta.get('chunks', '—')} 块。",
-            "- 判定方式：纯规则指标，不调用模型判分。",
-            f"- 出处命中：回答引用中包含标准 `doc_id`；答案正确：标准答案分词覆盖率 ≥ {ANSWER_COVERAGE_THRESHOLD}；"
-            "拒答正确：回答包含约定的拒答话术；引用校验通过：该题没有校验问题。",
+            "- 判定方式：按题库中人工标注的原子答案要点逐点计算，单点词项覆盖率 ≥ 0.6 视为命中；所有要点命中才计为答案达标。拒答按 `allow_refuse` 判定。引用校验通过率是回答无引用问题的题目占比；无引用要求组不计算该指标。",
+            f"- 请求失败 {meta['failed_requests']} 次；成功响应中抽取式降级 {meta['degraded_answers']} 次。错误响应不计入质量率与延迟。",
             "- 重复运行可能因大模型采样产生小幅波动。",
-            (f"- [WARNING] {meta['degraded_answers']} answers degraded to extractive, "
-             "metrics may be lower. Check network/API quota." if meta.get("degraded_answers") else
-             "- 本次所有回答均由大模型生成，未触发抽取式降级。"),
+            (f"- 本次有 {meta['degraded_answers']} 个成功响应使用抽取式兜底。" if meta.get("degraded_answers") else
+             "- 本次成功响应均未触发抽取式兜底。"),
             "",
             "## 二、三组对照",
             "",
-            "### 2.1 有检索 / 无检索 / 有材料无引用",
+            "### 2.1 有检索 / 无检索 / 无引用要求",
             "",
             _table(metrics["compare_rag"]),
             "",
@@ -330,6 +408,7 @@ def _write_report(
             "",
             "\n".join(f"- {line}" for line in conclusion),
             "",
+            _notes_section(),
         ]),
         encoding="utf-8",
     )
@@ -392,8 +471,10 @@ def run_eval(
                 if sleep_between:
                     time.sleep(sleep_between)
                 answer = body.get("answer") or ""
-                is_refuse = question["question_type"] == "refuse"
-                coverage = answer_coverage(question["answer"], answer) if not is_refuse else 0.0
+                is_refuse = question.get("allow_refuse", "false").strip().lower() == "true"
+                points_covered, points_required, point_coverage = answer_point_coverage(
+                    question.get("answer_points", ""), answer
+                )
                 citations = body.get("citations") or []
                 rows.append({
                     "mode": ablation,
@@ -404,7 +485,9 @@ def run_eval(
                     "standard_answer": question["answer"],
                     "source_doc_id": question["source_doc_id"],
                     "answer": answer,
-                    "coverage": round(coverage, 4),
+                    "points_covered": points_covered,
+                    "points_required": points_required,
+                    "point_coverage": round(point_coverage, 4),
                     "cite_hit": any(c.get("doc_id") == question["source_doc_id"] for c in citations)
                     if question["source_doc_id"] else False,
                     "is_refuse": is_refuse,
@@ -413,8 +496,10 @@ def run_eval(
                     "citations": citations,
                     "problems": body.get("problems") or [],
                     "latency_ms": body.get("latency_ms", 0),
+                    "retries_attempted": body.get("retries_attempted", 0),
+                    "generation_source": body.get("generation_source", ""),
                     "error": body.get("error", ""),
-                    "degraded": bool(body.get("degraded")),
+                    "degraded": bool(body.get("degraded")) and not bool(body.get("error")),
                 })
 
     metrics: dict[str, list[dict[str, Any]]] = {}
@@ -463,7 +548,9 @@ def run_eval(
         "chunks": stats.get("chunks"),
         "model": stats.get("model"),
         "python": sys.version.split()[0],
-        "degraded_answers": sum(1 for row in rows if row.get("degraded")),
+        "degraded_answers": sum(1 for row in rows if row.get("degraded") and not row.get("error")),
+        "failed_requests": sum(1 for row in rows if row.get("error")),
+        "retries_attempted": sum(int(row.get("retries_attempted", 0)) for row in rows),
         "retries": retries,
     }
 
@@ -547,8 +634,11 @@ def main(argv: list[str] | None = None) -> int:
                 f"平均延迟 {item['avg_latency_ms']} ms"
             )
     degraded = summary.get("run_meta", {}).get("degraded_answers", 0)
+    errors = summary.get("run_meta", {}).get("failed_requests", 0)
     if degraded:
-        print(f"[WARNING] {degraded} answers degraded to extractive mode, metrics may be lower.")
+        print(f"[WARNING] {degraded} successful responses used extractive fallback.")
+    if errors:
+        print(f"[WARNING] {errors} requests failed after retries.")
     print(f"Results written to {args.out}, report at {REPORT_PATH}")
     return 0
 

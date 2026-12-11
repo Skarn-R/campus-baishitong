@@ -48,8 +48,21 @@ def fake_state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             yield self.result["answer"]
 
     class FakeGenerator:
-        def stream(self, query: str, chunks: list[Any], allow_empty: bool = False) -> FakeStreamed:
+        def stream(
+            self,
+            query: str,
+            chunks: list[Any],
+            allow_empty: bool = False,
+            subqueries: list[str] | None = None,
+            missing_subqueries: list[str] | None = None,
+            require_citations: bool = True,
+            subquery_sources: list[dict[str, object]] | None = None,
+        ) -> FakeStreamed:
             calls["allow_empty"] = allow_empty
+            calls["subqueries"] = subqueries
+            calls["missing_subqueries"] = missing_subqueries
+            calls["require_citations"] = require_citations
+            calls["subquery_sources"] = subquery_sources
             if allow_empty:
                 return FakeStreamed("一般高校游泳馆在下午开放，具体时间请咨询场馆。")
             return FakeStreamed("出差结束后三十日内提交报销申请 [1]。")
@@ -65,11 +78,28 @@ def test_default_ask_uses_hybrid_and_verifies(fake_state: dict[str, Any]) -> Non
     assert response.status_code == 200
     body = response.json()
     assert body["ablation"] is None
+    assert body["generation_source"] == "llm"
     assert fake_state["search_modes"] == [None]
     assert fake_state["verify_called"] == 1
     assert body["citations"][0]["doc_id"] == "d1"
     assert body["problems"] and body["problems"][0]["reason"] == "没有标注出处"
     assert body["confidence"]["level"] == "medium"
+
+
+def test_coordinated_question_splits_only_clear_two_subject_questions() -> None:
+    assert api_module._split_coordinated_query("出差报销和缓考补交材料分别要在什么时限内完成？") == [
+        "出差报销要在什么时限内完成？",
+        "缓考补交材料要在什么时限内完成？",
+    ]
+    assert api_module._split_coordinated_query("哪些事项需要导师审核？") == ["哪些事项需要导师审核？"]
+    assert api_module._split_coordinated_query("校园卡挂失和差旅报销分别在哪里办理？") == [
+        "校园卡挂失分别在哪里办理？",
+        "差旅报销分别在哪里办理？",
+    ]
+    assert api_module._split_coordinated_query("出差和请假超过一定天数时需要更高层级审批，分别是谁审批？") == [
+        "出差超过多少天需要谁审批？",
+        "请假超过多少天需要谁审批？",
+    ]
 
 
 def test_no_retrieval_skips_search_and_generates_directly(fake_state: dict[str, Any]) -> None:
@@ -94,11 +124,103 @@ def test_ablation_passes_retrieval_mode(fake_state: dict[str, Any], ablation: st
     assert fake_state["search_modes"] == [mode]
 
 
-def test_no_cite_still_reports_problems_but_keeps_high_confidence(fake_state: dict[str, Any]) -> None:
+def test_no_cite_omits_citation_requirement_and_validation(fake_state: dict[str, Any]) -> None:
     response = client.post("/api/ask", json={"query": "报销材料", "ablation": "no_cite"})
     body = response.json()
-    assert body["problems"]
-    assert body["confidence"]["level"] == "high"
+    assert fake_state["require_citations"] is False
+    assert fake_state["verify_called"] == 0
+    assert body["generation_source"] == "llm"
+    assert body["problems"] == []
+    assert body["confidence"]["level"] == "medium"
+
+
+def test_coordinated_retrieval_keeps_supported_subquery_when_other_is_weak(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    strong_hit = {
+        "chunk_id": "d1_p0_c000", "doc_id": "d1", "text": "差旅报销在出差结束后三十日内完成。",
+        "doc_title": "差旅办法", "section_path": "期限", "page": None, "score": 0.4, "source_url": None,
+    }
+
+    class FakeService:
+        def search(self, query: str, top_k: int, mode: str | None = None) -> list[dict[str, Any]]:
+            calls.append(query)
+            if "出差报销" in query:
+                return [dict(strong_hit)]
+            return [{**strong_hit, "chunk_id": "d2_p0_c000", "score": 0.01, "doc_id": "d2"}]
+
+        def verify(self, answer: str, citations: dict[int, str]) -> list[dict[str, str]]:
+            return []
+
+    state = {
+        "router": type("Router", (), {"route": lambda self, query: {"route": "qa"}})(),
+        "service": FakeService(),
+        "generator": type("Generator", (), {"stream": lambda *args, **kwargs: None})(),
+        "llm": None,
+    }
+    monkeypatch.setattr(api_module, "get_state", lambda: state)
+    route, hits, early, extras = api_module._plan_ask(
+        "出差报销和缓考补交材料分别要在什么时限内完成？"
+    )
+    assert route == "qa"
+    assert calls == ["出差报销要在什么时限内完成？", "缓考补交材料要在什么时限内完成？"]
+    assert [hit["doc_id"] for hit in hits] == ["d1"]
+    assert early is None
+    assert extras["missing_subqueries"] == ["缓考补交材料要在什么时限内完成？"]
+    assert extras["subquery_sources"] == [
+        {"query": "出差报销要在什么时限内完成？", "chunk_ids": ["d1_p0_c000"]},
+        {"query": "缓考补交材料要在什么时限内完成？", "chunk_ids": []},
+    ]
+
+
+def test_low_retrieval_clarification_uses_refusal_marker(fake_state: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """弱相关命中时先声明依据不足，再给澄清方向。"""
+    original_get_state = api_module.get_state
+    state = original_get_state()
+    original_search = state["service"].search
+
+    class WeakService:
+        def search(self, query: str, top_k: int, mode: str | None = None) -> list[dict[str, Any]]:
+            hits = original_search(query, top_k, mode)
+            for hit in hits:
+                hit["score"] = 0.01
+            return hits
+
+        def verify(self, answer: str, citations: dict[int, str]) -> list[dict[str, str]]:
+            return []
+
+    state["service"] = WeakService()
+    monkeypatch.setattr(api_module, "get_state", lambda: state)
+    response = client.post("/api/ask", json={"query": "報销材料具体在哪里"})
+    assert response.status_code == 200
+    body = response.json()
+    assert "没查到相关规定" in body["answer"]
+    assert body["confidence"]["level"] == "low"
+    assert body["followups"]
+
+
+def test_answer_prompt_prioritizes_question_and_citation_support(tmp_path: Path) -> None:
+    from agent.generate import AnswerGenerator
+
+    generator = AnswerGenerator(None, tmp_path / "missing-prompt.txt")
+    assert "只回答被问到的要点" in generator.system_prompt
+    assert "只能依据【材料】" in generator.system_prompt
+    assert "没查到相关规定" in generator.system_prompt
+
+
+def test_multi_question_generation_context_requests_subanswer_coverage(tmp_path: Path) -> None:
+    from agent.generate import AnswerGenerator
+
+    generator = AnswerGenerator(None, tmp_path / "missing-prompt.txt")
+    messages = generator._messages(
+        "出差报销和缓考分别何时完成？",
+        [],
+        subqueries=["出差报销何时完成？", "缓考何时完成？"],
+        missing_subqueries=["缓考何时完成？"],
+    )
+    prompt = messages[1]["content"]
+    assert "已分别检索" in prompt
+    assert "缓考何时完成" in prompt
+    assert "不得猜测" in prompt
 
 
 def test_invalid_ablation_is_rejected() -> None:
@@ -132,8 +254,9 @@ def test_eval_summary_reads_results(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         "compare_rag": [{
             "mode": "", "label": "完整系统", "questions": 30, "answered": 26,
             "cite_hit_rate": 0.8, "answer_correct_rate": 0.7,
-            "refuse_correct_rate": 0.9, "citation_pass_rate": 0.6,
-            "avg_latency_ms": 4200, "p50_latency_ms": 3900,
+            "refuse_correct_rate": 0.9, "citation_pass_rate": None,
+            "avg_latency_ms": 4200, "p50_latency_ms": 3900, "p95_latency_ms": 6500,
+            "request_errors": 1, "degraded_answers": 2,
         }],
         "compare_recall": [],
         "ablation": [],
@@ -143,6 +266,8 @@ def test_eval_summary_reads_results(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert body["available"] is True
     assert body["total_questions"] == 30
     assert body["compare_rag"][0]["label"] == "完整系统"
+    assert body["compare_rag"][0]["citation_pass_rate"] is None
+    assert body["compare_rag"][0]["p95_latency_ms"] == 6500
     assert body["run_meta"]["model"] == "deepseek-chat"
 
 
@@ -188,10 +313,11 @@ def test_hybrid_search_modes_order_candidates() -> None:
 def test_degraded_detection() -> None:
     from eval.run_eval import _looks_degraded
 
-    assert _looks_degraded({"answer": "我查到这些内容：\n1. 出差前审批 [1]"}, None)
+    assert _looks_degraded({"answer": "我查到这些内容：\n1. 兜底 [1]"}, None)
     assert not _looks_degraded({"answer": "出差坐飞机选经济舱 [1]。"}, None)
-    assert _looks_degraded({"answer": "这个我暂时没查到相关规定。"}, "no_retrieval")
-    assert not _looks_degraded({"answer": "这个我暂时没查到相关规定。"}, None)
+    assert not _looks_degraded({"answer": "这个我暂时没查到相关规定。"}, "no_retrieval")
+    assert _looks_degraded({"answer": "依据材料给出回答。", "generation_source": "extractive"}, None)
+    assert not _looks_degraded({"answer": "我查到这些内容：", "generation_source": "llm"}, None)
 
 
 def test_eval_retries_degraded_answer() -> None:
@@ -220,3 +346,123 @@ def test_eval_retries_degraded_answer() -> None:
     assert client.calls == 2
     assert body["confidence"]["level"] == "high"
     assert not body.get("degraded")
+    assert body["retries_attempted"] == 1
+
+
+def test_eval_retries_rate_limit_without_marking_degraded() -> None:
+    from eval.run_eval import _ask
+
+    class FakeResponse:
+        def __init__(self, status_code: int, body: dict | None = None, headers: dict | None = None) -> None:
+            self.status_code = status_code
+            self._body = body or {}
+            self.headers = headers or {}
+
+        def json(self) -> dict:
+            return self._body
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def post(self, url: str, json: dict) -> FakeResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return FakeResponse(429, headers={"Retry-After": "0"})
+            return FakeResponse(200, {"answer": "答案 [1]"})
+
+    client = FakeClient()
+    body = _ask(client, "http://x", "问题", None, retries=2, retry_wait=0)
+    assert client.calls == 2
+    assert body["retries_attempted"] == 1
+    assert not body.get("error")
+    assert not body.get("degraded")
+
+
+def test_failed_request_is_not_counted_as_degraded() -> None:
+    from eval.run_eval import _ask
+
+    class FakeResponse:
+        status_code = 429
+        headers = {"Retry-After": "0"}
+
+    class FakeClient:
+        def post(self, url: str, json: dict) -> FakeResponse:
+            return FakeResponse()
+
+    body = _ask(FakeClient(), "http://x", "问题", None, retries=0, retry_wait=0)
+    assert body["error"] == "HTTP 429"
+    assert not body.get("degraded")
+    assert body["retries_attempted"] == 0
+
+
+def test_answer_point_coverage_requires_every_annotated_point() -> None:
+    from eval.run_eval import answer_point_coverage
+
+    assert answer_point_coverage("出差结束后三十日内报销|缓考应在三日内补交材料", "出差结束后三十日内报销") == (1, 2, 0.5)
+    assert answer_point_coverage("出差结束后三十日内报销|缓考应在三日内补交材料", "出差结束后三十日内报销，缓考应在三日内补交材料") == (2, 2, 1.0)
+
+
+def test_no_cite_prompt_removes_inline_citation_requirement(tmp_path: Path) -> None:
+    from agent.generate import AnswerGenerator
+
+    generator = AnswerGenerator(None, tmp_path / "missing-prompt.txt")
+    system = generator._messages("问题", [{"text": "材料", "doc_title": "标题", "page": None, "section_path": ""}], require_citations=False)[0]["content"]
+    assert "不输出来源编号或引用标记" in system
+    assert "事实句末必须标注" not in system
+
+
+def test_extractive_no_cite_answer_has_no_inline_references(tmp_path: Path) -> None:
+    from agent.generate import AnswerGenerator
+    from agent.generate import StreamedAnswer
+
+    generator = AnswerGenerator(None, tmp_path / "missing-prompt.txt")
+    streamed = StreamedAnswer(
+        generator,
+        "报销需要提交什么材料",
+        [{"text": "报销需要提交出差审批单和报销单材料。", "chunk_id": "c1", "doc_title": "办法", "section_path": "", "page": None}],
+        require_citations=False,
+    )
+    answer = "".join(streamed)
+    assert "[1]" not in answer
+    assert streamed.result["used"] == [1]
+
+
+def test_multi_question_prompt_maps_evidence_to_each_subquery(tmp_path: Path) -> None:
+    from agent.generate import AnswerGenerator
+
+    generator = AnswerGenerator(None, tmp_path / "missing-prompt.txt")
+    messages = generator._messages(
+        "A和B分别是什么？",
+        [
+            {"chunk_id": "a", "text": "A证据", "doc_title": "A", "page": None, "section_path": ""},
+            {"chunk_id": "b", "text": "B证据", "doc_title": "B", "page": None, "section_path": ""},
+        ],
+        subqueries=["A是什么？", "B是什么？"],
+        subquery_sources=[
+            {"query": "A是什么？", "chunk_ids": ["a"]},
+            {"query": "B是什么？", "chunk_ids": []},
+        ],
+    )
+    prompt = messages[1]["content"]
+    assert "A是什么？：[1]" in prompt
+    assert "B是什么？：无足够材料" in prompt
+
+
+def test_eval_metrics_exclude_errors_and_mark_no_cite_validation_na() -> None:
+    from eval.run_eval import _mode_metrics
+
+    base = {
+        "mode": "no_cite", "source_doc_id": "d1", "citations": [{"doc_id": "d1"}],
+        "is_refuse": False, "refused": False, "points_covered": 1, "points_required": 1,
+        "problems": [], "latency_ms": 200, "degraded": False,
+    }
+    metrics = _mode_metrics([
+        base,
+        {**base, "error": "HTTP 429", "latency_ms": 2, "degraded": True},
+    ])
+    assert metrics["answer_correct_rate"] == 1.0
+    assert metrics["citation_pass_rate"] is None
+    assert metrics["request_errors"] == 1
+    assert metrics["degraded_answers"] == 0
+    assert metrics["avg_latency_ms"] == 200

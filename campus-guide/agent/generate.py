@@ -9,22 +9,26 @@ from typing import Literal, TypedDict
 
 import config
 from agent.llm import ChatMessage, LLMClient
-
-logger = logging.getLogger("campus_guide")
 from retrieval.hybrid import SearchHit
 from retrieval.text import split_sentences, tokenize
+
+logger = logging.getLogger("campus_guide")
 
 _DEFAULT_PROMPT = """你是“校园百事通”，桂电南宁研究院的校园事务助手，说话像一个热心的学长：
 简短、具体、不绕弯子，用“你”称呼同学。
 
 【铁律】
-1. 只能依据【材料】里的内容回答，不得用你的常识补充任何事实。
-2. 每一个事实性陈述后面必须标注来源编号，如 [1]；一句话有多个事实就标多个。
-3. 材料里没有答案时，直接说“这个我暂时没查到相关规定”，并建议去问哪个部门。
-4. 材料之间冲突时，采用更新（生效日期更晚）的那份，并说明“以新版为准”。
-5. 全文控制在 200 字以内；步骤类可以用 1. 2. 3. 罗列。
+1. 只能依据【材料】里的内容回答，不得用常识、经验或猜测补充任何事实。
+2. 先直接回答【用户问题】本身；只回答被问到的要点，不主动扩展其他流程、提醒、地点、时间或材料。
+3. 每个事实句末必须标注能直接支持该句的材料编号，如 [1]。同一句包含多个事实时，分别确认出处；不得用无关材料编号装饰回答。
+4. 先识别问题要求的具体字段（如金额、日期、审批人或材料清单）；材料只提到相关主题但没有明确给出所问字段时，必须拒答，不得用相关流程或条件代替答案。
+5. 材料未提供答案、检索结果明显无关，或只能靠推测得出答案时，必须明确说“这个我暂时没查到相关规定”，不得给猜测性答案；可简短建议咨询相关部门。若材料可能相关但问题指代不清，可在这句之后追加一个简短澄清问题，不能把澄清写成已知答案。
+6. 材料之间冲突时，优先采用生效日期较晚的材料，并说明“以新版为准”。
+7. 办事流程问题按“结论 → 必要步骤 → 必要材料”回答；只列解决问题所需内容。
+8. 全文通常不超过 120 字；多步骤问题可适当延长，但不得添加无关事实。
+9. 不要输出“根据您提供的材料”这类书面语，也不要说“作为 AI”。
 
-【输出格式】直接输出回答正文，不要输出 JSON 或任何解释，正文里用 [n] 标注来源编号。
+【输出格式】直接输出回答正文，不要输出 JSON、标题、前后缀或任何解释，正文里用 [n] 标注来源编号。
 """
 
 
@@ -57,8 +61,20 @@ class AnswerGenerator:
             lines.append(f"[{index}] {header}\n{chunk.get('text', '')[:800]}")
         return "\n\n".join(lines)
 
-    def _extractive(self, query: str, chunks: list[SearchHit]) -> GenerationResult:
+    def _extractive(
+        self,
+        query: str,
+        chunks: list[SearchHit],
+        missing_subqueries: list[str] | None = None,
+        require_citations: bool = True,
+    ) -> GenerationResult:
         query_tokens = set(tokenize(query))
+        if missing_subqueries:
+            return {
+                "answer": "这个我暂时没查到相关规定。建议直接咨询相关部门，或换一个说法再问一次。",
+                "used": [],
+                "confidence": "low",
+            }
         candidates: list[tuple[int, int, int, str]] = []
         for index, chunk in enumerate(chunks[:3], 1):
             for sentence in split_sentences(chunk.get("text", "")):
@@ -69,8 +85,9 @@ class AnswerGenerator:
                     continue
                 if re.match(r"^(第[一二三四五六七八九十百]+[条章]|[一二三四五六七八九十]+、)", sentence) and len(sentence) < 22:
                     continue
-                hits = len(query_tokens & set(tokenize(sentence)))
-                if hits:
+                sentence_tokens = set(tokenize(sentence))
+                hits = len(query_tokens & sentence_tokens)
+                if hits >= 2 and hits / max(1, len(query_tokens)) >= 0.55:
                     candidates.append((hits, len(sentence), index, sentence))
         if not candidates:
             return {
@@ -101,12 +118,16 @@ class AnswerGenerator:
             }
         if len(picked) == 1:
             index, sentence = picked[0]
+            answer = f"我查到这条：{sentence} [{index}]。" if require_citations else sentence + "。"
             return {
-                "answer": f"我查到这条：{sentence} [{index}]。",
+                "answer": answer,
                 "used": [index],
                 "confidence": "medium",
             }
-        body = "".join(f"{position}. {sentence} [{index}]\n" for position, (index, sentence) in enumerate(picked, 1))
+        body = "".join(
+            f"{position}. {sentence} [{index}]\n" if require_citations else f"{position}. {sentence}\n"
+            for position, (index, sentence) in enumerate(picked, 1)
+        )
         confidence = "high" if best_hits >= 2 and len(picked) >= 2 else "medium"
         return {
             "answer": "我查到这些内容：\n" + body.rstrip(),
@@ -114,12 +135,44 @@ class AnswerGenerator:
             "confidence": confidence,
         }
 
-    def _messages(self, query: str, chunks: list[SearchHit]) -> list[ChatMessage]:
+    def _messages(
+        self,
+        query: str,
+        chunks: list[SearchHit],
+        subqueries: list[str] | None = None,
+        missing_subqueries: list[str] | None = None,
+        require_citations: bool = True,
+        subquery_sources: list[dict[str, object]] | None = None,
+    ) -> list[ChatMessage]:
+        retrieval_note = ""
+        if subqueries and len(subqueries) > 1:
+            retrieval_note = f"\n\n【检索拆分】\n已分别检索：{'；'.join(subqueries)}。请按原顺序逐项回答，每项只使用对应子问题的材料；某项材料不足时只对该项明确拒答，不要把其他子问题的材料用于补答。"
+            if missing_subqueries:
+                retrieval_note += f"以下子问题未检索到足够依据，必须对这些子问题明确说明暂未查到，不得猜测：{'；'.join(missing_subqueries)}。"
+            if subquery_sources:
+                citation_indices = {chunk["chunk_id"]: index for index, chunk in enumerate(chunks, 1)}
+                evidence_lines = []
+                for item in subquery_sources:
+                    refs = [citation_indices[chunk_id] for chunk_id in item["chunk_ids"] if chunk_id in citation_indices]
+                    evidence = "、".join(f"[{index}]" for index in refs) if refs else "无足够材料"
+                    evidence_lines.append(f"- {item['query']}：{evidence}")
+                retrieval_note += "\n各子问题对应的证据范围：\n" + "\n".join(evidence_lines)
+        system_prompt = self.system_prompt
+        if not require_citations:
+            lines = []
+            for line in system_prompt.splitlines():
+                if line.startswith("3."):
+                    lines.append("3. 只依据材料回答，不输出来源编号或引用标记。")
+                elif line.startswith("【输出格式】"):
+                    lines.append("【输出格式】直接输出回答正文，不要输出 JSON、标题、前后缀或任何解释。")
+                else:
+                    lines.append(line)
+            system_prompt = "\n".join(lines)
         return [
-            {"role": "system", "content": self.system_prompt},
+            {"role": "system", "content": system_prompt},
             {
                 "role": "user",
-                "content": f"【材料】\n{self._materials(chunks)}\n\n【用户问题】\n{query}\n\n请直接输出回答正文。",
+                "content": f"【材料】\n{self._materials(chunks)}\n\n【用户问题】\n{query}{retrieval_note}\n\n请直接输出回答正文。",
             },
         ]
 
@@ -133,7 +186,16 @@ class AnswerGenerator:
             {"role": "user", "content": query},
         ]
 
-    def stream(self, query: str, chunks: list[SearchHit], allow_empty: bool = False) -> "StreamedAnswer":
+    def stream(
+        self,
+        query: str,
+        chunks: list[SearchHit],
+        allow_empty: bool = False,
+        subqueries: list[str] | None = None,
+        missing_subqueries: list[str] | None = None,
+        require_citations: bool = True,
+        subquery_sources: list[dict[str, object]] | None = None,
+    ) -> "StreamedAnswer":
         """流式生成回答；迭代得到文本片段，迭代结束后读取 result。
 
         Args:
@@ -142,7 +204,16 @@ class AnswerGenerator:
             allow_empty: 为 True 时即使没有材料也让模型直接作答，
                 仅用于评测中的“无检索直答”对照组。
         """
-        return StreamedAnswer(self, query, chunks, allow_empty=allow_empty)
+        return StreamedAnswer(
+            self,
+            query,
+            chunks,
+            allow_empty=allow_empty,
+            subqueries=subqueries,
+            missing_subqueries=missing_subqueries,
+            require_citations=require_citations,
+            subquery_sources=subquery_sources,
+        )
 
     def generate(self, query: str, chunks: list[SearchHit], allow_empty: bool = False) -> GenerationResult:
         """只依据给定材料生成回答（一次性返回）。"""
@@ -171,11 +242,19 @@ class StreamedAnswer:
         query: str,
         chunks: list[SearchHit],
         allow_empty: bool = False,
+        subqueries: list[str] | None = None,
+        missing_subqueries: list[str] | None = None,
+        require_citations: bool = True,
+        subquery_sources: list[dict[str, object]] | None = None,
     ) -> None:
         self._generator = generator
         self._query = query
         self._chunks = chunks
         self._allow_empty = allow_empty
+        self._subqueries = subqueries
+        self._missing_subqueries = missing_subqueries
+        self._require_citations = require_citations
+        self._subquery_sources = subquery_sources
         self.result: GenerationResult = {"answer": "", "used": [], "confidence": "low"}
         self.from_llm = False
         self.truncated = False
@@ -195,7 +274,14 @@ class StreamedAnswer:
             finished = False
             try:
                 messages = (
-                    generator._messages(self._query, self._chunks)
+                    generator._messages(
+                        self._query,
+                        self._chunks,
+                        subqueries=self._subqueries,
+                        missing_subqueries=self._missing_subqueries,
+                        require_citations=self._require_citations,
+                        subquery_sources=self._subquery_sources,
+                    )
                     if self._chunks
                     else generator._direct_messages(self._query)
                 )
@@ -230,6 +316,11 @@ class StreamedAnswer:
                     "confidence": "low",
                 }
                 return
-        fallback = generator._extractive(self._query, self._chunks)
+        fallback = generator._extractive(
+            self._query,
+            self._chunks,
+            missing_subqueries=self._missing_subqueries,
+            require_citations=self._require_citations,
+        )
         self.result = fallback
         yield fallback["answer"]

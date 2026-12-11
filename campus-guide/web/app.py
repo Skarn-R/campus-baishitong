@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import html
 import json
-import os
 import platform
 import sys
 from collections.abc import Iterator
@@ -18,9 +17,9 @@ from typing import Any
 
 import httpx
 import streamlit as st
-from dotenv import load_dotenv
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from demo_data import (  # noqa: E402
     DEMO_ABLATION,
     DEMO_DOCS,
@@ -34,9 +33,13 @@ from demo_data import (  # noqa: E402
     demo_stats,
 )
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+import config  # noqa: E402
 
-API_BASE_URL = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+API_BASE_URL = config.api_base_url()
+"""后端地址统一由 `config.py` 读取，不在前端重复解析环境变量。"""
+
+SESSION_EXPIRED = "登录已过期，请重新登录。"
+"""管理端令牌失效的统一提示文案。"""
 PAGES = ("对话", "办事向导", "管理后台")
 ADMIN_PAGES = ("概览", "知识库管理", "通知管理", "入库任务", "评测看板", "日志管理")
 NOTICE_CATEGORIES = ["教务", "后勤", "财务", "学工", "其他"]
@@ -472,7 +475,8 @@ def render_guide() -> None:
             if result == 200 and isinstance(response, dict):
                 st.session_state.guide_state = response
                 st.rerun()
-            st.error(f"无法开始向导：{result} {response}")
+            else:
+                st.error(f"无法开始向导：{result} {response}")
         return
 
     if state.get("status") == "active":
@@ -615,7 +619,7 @@ def render_admin_kb() -> None:
         if status == 200 and isinstance(data, dict):
             st.success(f"已创建入库任务：{data.get('task_id')}，请到“入库任务”查看进度。")
         elif status == 401:
-            st.error("登录已过期，请重新登录。")
+            st.error(SESSION_EXPIRED)
         elif status == 503:
             st.error("后端未配置 ADMIN_PASSWORD。")
         else:
@@ -627,7 +631,7 @@ def render_admin_kb() -> None:
             st.success(f"重建完成：{data.get('docs', '?')} 篇 / {data.get('chunks', '?')} 块")
             st.rerun()
         elif status == 401:
-            st.error("登录已过期，请重新登录。")
+            st.error(SESSION_EXPIRED)
         else:
             st.error(f"入库失败：{status} {data}")
 
@@ -661,7 +665,7 @@ def render_admin_kb() -> None:
             st.session_state.preview_doc = doc_id
             st.session_state.preview_chunks = chunk_data.get("chunks", [])
         elif chunk_status == 401:
-            st.error("登录已过期，请重新登录。")
+            st.error(SESSION_EXPIRED)
         else:
             st.error(f"获取切块失败：{chunk_status} {chunk_data}")
 
@@ -684,7 +688,7 @@ def render_admin_kb() -> None:
             st.success("文档已标记为已失效，并已从检索中排除。")
             st.rerun()
         elif disable_status == 401:
-            st.error("登录已过期，请重新登录。")
+            st.error(SESSION_EXPIRED)
         else:
             st.error(f"禁用失败：{disable_status} {disable_data}")
 
@@ -708,7 +712,7 @@ def render_admin_tasks() -> None:
         else:
             st.info("还没有入库任务。上传文档后这里会显示解析与建索引进度。")
     elif status == 401:
-        st.warning("登录已过期，请重新登录。")
+        st.warning(SESSION_EXPIRED)
     else:
         st.error(f"无法获取任务：{status} {data}")
 
@@ -789,7 +793,7 @@ def render_admin_notices() -> None:
     st.markdown('<div class="cg-section">全部通知</div>', unsafe_allow_html=True)
     status, data = api_request("GET", "/api/admin/notices", admin=True)
     if status == 401:
-        st.warning("登录已过期，请重新登录。")
+        st.warning(SESSION_EXPIRED)
         return
     if status != 200 or not isinstance(data, dict):
         st.error(f"无法获取通知：{status} {data}")
@@ -826,7 +830,8 @@ def render_admin_notices() -> None:
                 )
                 if result == 200:
                     st.rerun()
-                st.error("操作失败")
+                else:
+                    st.error("操作失败")
             if cols[1].button(
                 "取消置顶" if notice.get("pinned") else "置顶", key=f"nt_pin_{notice_id}", width="stretch"
             ):
@@ -838,13 +843,15 @@ def render_admin_notices() -> None:
                 )
                 if result == 200:
                     st.rerun()
-                st.error("操作失败")
+                else:
+                    st.error("操作失败")
             confirm = cols[3].checkbox("确认删除", key=f"nt_confirm_{notice_id}")
             if cols[2].button("删除", key=f"nt_delete_{notice_id}", width="stretch", disabled=not confirm):
                 result, _ = api_request("DELETE", f"/api/admin/notices/{notice_id}", admin=True)
                 if result == 200:
                     st.rerun()
-                st.error("删除失败")
+                else:
+                    st.error("删除失败")
 
             with st.form(f"notice_edit_{notice_id}"):
                 st.markdown("**编辑**")
@@ -905,8 +912,11 @@ def render_admin_eval() -> None:
                 "出处命中率": f"{item['cite_hit_rate']:.1%}",
                 "答案正确率": f"{item['answer_correct_rate']:.1%}" if item.get("answer_questions") else "—",
                 "拒答正确率": f"{item['refuse_correct_rate']:.1%}" if item.get("refuse_questions") else "—",
-                "引用校验通过率": f"{item['citation_pass_rate']:.1%}",
+                "引用校验通过率": f"{item['citation_pass_rate']:.1%}" if item.get("citation_pass_rate") is not None else "—",
                 "平均延迟": f"{item['avg_latency_ms']} ms",
+                "p95延迟": f"{item.get('p95_latency_ms', 0)} ms",
+                "请求错误": item.get("request_errors", 0),
+                "降级回答": item.get("degraded_answers", 0),
             }
             for item in group
         ]
@@ -920,10 +930,10 @@ def render_admin_eval() -> None:
         cols[1].metric("出处命中率", f"{full['cite_hit_rate']:.1%}")
         cols[2].metric("拒答正确率", f"{full['refuse_correct_rate']:.1%}" if full.get("refuse_questions") else "—")
         cols[3].metric("平均延迟", f"{full['avg_latency_ms']} ms")
-    _group_table("三组对照：有检索 / 无检索 / 有材料无引用", compare_rag)
+    _group_table("三组对照：有检索 / 无检索 / 无引用要求", compare_rag)
     _group_table("三组对照：混合召回 / 仅BM25 / 仅向量", data.get("compare_recall") or [])
     _group_table("消融实验", data.get("ablation") or [])
-    st.caption("指标由 eval/run_eval.py 生成，判定为纯规则指标；逐题明细见 eval/results/per_question.csv。")
+    st.caption("答案达标需覆盖题库人工标注的全部原子要点；无引用要求组不计算引用校验通过率。请求错误与成功响应中的抽取式降级分开统计。逐题明细见 eval/results/per_question.csv。")
 
 
 def _format_size(size: int) -> str:
@@ -948,7 +958,7 @@ def render_admin_logs() -> None:
 
     status, data = api_request("GET", "/api/admin/logs", admin=True)
     if status == 401:
-        st.warning("登录已过期，请重新登录。")
+        st.warning(SESSION_EXPIRED)
         return
     if status != 200 or not isinstance(data, dict):
         st.error(f"无法读取日志：{status} {data}")
@@ -1013,7 +1023,8 @@ def render_admin_logs() -> None:
             if result == 200:
                 st.session_state.log_notice = f"已删除 {selected['name']}"
                 st.rerun()
-            st.error(f"删除失败：{result} {detail}")
+            else:
+                st.error(f"删除失败：{result} {detail}")
         st.divider()
         st.markdown("**清空全部日志**")
         confirm_all = st.checkbox("确认清空全部日志（不可恢复）", key="log_clear_confirm")
@@ -1022,7 +1033,8 @@ def render_admin_logs() -> None:
             if result == 200 and isinstance(detail, dict):
                 st.session_state.log_notice = f"已删除 {detail.get('deleted', 0)} 个日志文件"
                 st.rerun()
-            st.error(f"清空失败：{result} {detail}")
+            else:
+                st.error(f"清空失败：{result} {detail}")
 
 
 def render_admin() -> None:
