@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
 import threading
+import time
 from collections import deque
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -67,6 +69,17 @@ class DailyJsonFileHandler(logging.Handler):
         self._date: str | None = None
         self._stream: Any = None
         self._lock = threading.RLock()
+        self._retry_at = 0.0
+
+    def pause(self, exc: OSError) -> None:
+        try:
+            self._close_stream()
+        except OSError:
+            pass
+        # 避免通过同一日志器递归报错。
+        if not self._retry_at:
+            print(f"WARNING 文件日志不可写，暂仅输出到控制台，30 秒后随新日志重试：{exc}", file=sys.stderr)
+        self._retry_at = time.monotonic() + 30
 
     def _open(self, day: str) -> None:
         self._close_stream()
@@ -88,10 +101,18 @@ class DailyJsonFileHandler(logging.Handler):
         try:
             day = _day_of(record)
             with self._lock:
+                if self._retry_at and time.monotonic() < self._retry_at:
+                    return
                 if self._date != day or self._stream is None:
                     self._open(day)
                 self._stream.write(json.dumps(_payload(record), ensure_ascii=False) + "\n")
                 self._stream.flush()
+                if self._retry_at:
+                    self._retry_at = 0.0
+                    print(f"INFO 文件日志已恢复：{self.directory}", file=sys.stderr)
+        except OSError as exc:
+            with self._lock:
+                self.pause(exc)
         except Exception:  # noqa: BLE001
             self.handleError(record)
 
@@ -127,11 +148,10 @@ def setup_logging() -> logging.Logger:
     console.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
     logger.addHandler(console)
 
-    _file_handler = DailyJsonFileHandler(log_dir())
+    _file_handler = DailyJsonFileHandler(ROOT / config.log_dir())
     logger.addHandler(_file_handler)
-    # 启动时就建好当天文件，保证后台列表能看到
-    _file_handler._open(date.today().strftime("%Y-%m-%d"))
-    cleanup_old_logs()
+    # 启动时不预先创建当天文件：文件由第一条日志写入时才创建，
+    # 避免服务空转一天后后台日志列表里出现空文件。
     return logger
 
 

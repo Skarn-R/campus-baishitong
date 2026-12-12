@@ -59,6 +59,17 @@ def test_handler_writes_json_lines(log_dir: Path) -> None:
     assert "ts" in row
 
 
+def test_setup_logging_does_not_create_file_until_first_write(log_dir: Path) -> None:
+    """启动时不应预建当天日志文件；只有真正写入时才创建。"""
+    logger = ls.setup_logging()
+    target = log_dir / f"app-{date.today().isoformat()}.log"
+    assert not target.exists(), "启动后不应存在空日志文件"
+
+    logger.info(json.dumps({"event": "request", "path": "/api/health"}, ensure_ascii=False))
+    assert target.exists(), "写入后应创建当天文件"
+    assert len(target.read_text(encoding="utf-8").strip().splitlines()) == 1
+
+
 def test_list_read_filter_and_delete(log_dir: Path) -> None:
     today = date.today().isoformat()
     yesterday = (date.today() - timedelta(days=1)).isoformat()

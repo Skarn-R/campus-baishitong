@@ -66,3 +66,7 @@ app/shots/
 /*.pptx
 /*.xlsx
 /*.pdf
+
+# ---- 本地独立工具与构建产物（非本项目运行时，不入库）----
+# CampusManager 是本机使用的 C# 管理工具，含编译产物与调试日志
+CampusManager/
