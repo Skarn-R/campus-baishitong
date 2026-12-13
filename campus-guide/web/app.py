@@ -19,6 +19,7 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from theme import THEME_CSS  # noqa: E402
 from guide import render_matter_grid  # noqa: E402
 from campus import render_campus, render_campus_admin  # noqa: E402
 import config  # noqa: E402
@@ -35,75 +36,55 @@ SUGGESTIONS = (
 )
 NOTICE_CATEGORIES = ["教务", "后勤", "财务", "学工", "其他"]
 
-CSS = """
-<style>
-:root{
-  --cg-ink:#1b2a3a; --cg-ink2:#5a6b7d; --cg-line:#e3e8ef; --cg-bg:#f4f6f9;
-  --cg-pri:#1f4e79; --cg-side:#132c44;
-}
-.stApp{background:var(--cg-bg);}
-.block-container{padding-top:1.2rem;padding-bottom:2rem;max-width:1120px;}
-#MainMenu,footer{visibility:hidden;}
-header[data-testid="stHeader"]{background:transparent;}
-h1,h2,h3,h4{color:var(--cg-ink);}
+CSS = THEME_CSS
 
-/* sidebar */
-section[data-testid="stSidebar"]{background:var(--cg-side);}
-section[data-testid="stSidebar"] *{color:#c9d6e4;}
-section[data-testid="stSidebar"] .cg-brand{font-size:20px;font-weight:700;color:#fff;letter-spacing:.5px;}
-section[data-testid="stSidebar"] .cg-brand span{display:block;font-size:11px;font-weight:400;color:#8ba3bb;margin-top:4px;letter-spacing:.3px;}
-section[data-testid="stSidebar"] .stButton>button{
-  background:transparent !important;border:1px solid transparent !important;color:#c9d6e4 !important;
-  text-align:left;justify-content:flex-start;border-radius:8px;font-size:13.5px;
-}
-section[data-testid="stSidebar"] .stButton>button p{color:inherit !important;}
-section[data-testid="stSidebar"] .stButton>button:hover{background:#1a3a58 !important;color:#fff !important;}
-section[data-testid="stSidebar"] .stButton>button[kind="primary"]{background:#1c3d5c !important;color:#fff !important;border-color:#2c5a80 !important;}
-section[data-testid="stSidebar"] [data-testid="stCaptionContainer"]{color:#8ba3bb;}
-.cg-nav-label{font-size:11.5px;color:#7e95ac;letter-spacing:.4px;margin:18px 0 6px;}
+CAMPUS_ILLUSTRATION = """<div class="cg-hero-art" role="img" aria-label="校园建筑与绿荫插画">
+<svg viewBox="0 0 560 250" xmlns="http://www.w3.org/2000/svg">
+  <rect width="560" height="250" rx="10" fill="#E3EEE6"/>
+  <circle cx="432" cy="54" r="25" fill="#EFD4A2"/>
+  <path d="M0 176 Q100 139 205 178 T410 167 T560 176 V250 H0Z" fill="#C7DCC5"/>
+  <path d="M0 204 Q150 165 285 204 T560 194 V250 H0Z" fill="#96BBA0"/>
+  <path d="M214 250 L271 168 H306 L360 250Z" fill="#F8F4EA"/>
+  <g fill="#FCFAF4" stroke="#B5C9B7" stroke-width="2">
+    <path d="M70 127h112v64H70zM58 126l68-34 69 34z"/>
+    <path d="M344 114h117v70H344zM332 113l70-37 71 37z"/>
+    <path d="M204 113h112v73H204zM192 112l68-39 68 39z"/>
+  </g>
+  <g fill="#5B8D71">
+    <path d="M93 147h16v23H93zM139 147h16v23h-16zM366 135h19v24h-19zM422 135h19v24h-19z"/>
+    <path d="M228 134h15v20h-15zM278 134h15v20h-15z"/>
+  </g>
+  <g stroke="#315F49" stroke-width="7" stroke-linecap="round">
+    <path d="M42 222V152M504 227v-78M186 225v-47M390 230v-49"/>
+  </g>
+  <g fill="#397957">
+    <circle cx="42" cy="144" r="30"/><circle cx="504" cy="139" r="35"/>
+    <circle cx="179" cy="172" r="22"/><circle cx="390" cy="170" r="25"/>
+  </g>
+  <g fill="#D09B58">
+    <circle cx="38" cy="217" r="3"/><circle cx="522" cy="222" r="3"/><circle cx="170" cy="233" r="3"/>
+  </g>
+</svg></div>"""
 
-/* main */
-.cg-topbar{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--cg-line);padding:0 0 14px;margin-bottom:20px;}
-.cg-crumb{font-size:13px;color:var(--cg-ink2);}
-.cg-crumb b{color:var(--cg-ink);font-weight:600;}
-.cg-hero{background:linear-gradient(135deg,#1f4e79,#2c6a9e);color:#fff;border-radius:16px;padding:26px 28px;margin:4px 0 22px;}
-.cg-hero h2{margin:0 0 6px;color:#fff;font-size:24px;}
-.cg-hero p{margin:0;color:#d7e6f6;font-size:13.5px;line-height:1.7;}
-.cg-section{font-size:13px;font-weight:700;color:var(--cg-ink);margin:16px 0 8px;border-left:3px solid var(--cg-pri);padding-left:8px;}
-.cg-meta{display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:12px;color:var(--cg-ink2);}
-.cg-badge{font-size:11px;padding:2px 8px;border-radius:6px;border:1px solid;}
-.cg-badge.high{color:#2e7d5b;background:#e9f5ef;border-color:#cfe7dc;}
-.cg-badge.medium{color:#8a6a1f;background:#fdf6e3;border-color:#ecdcb0;}
-.cg-badge.low{color:#b5433a;background:#fdeeed;border-color:#f0c9c5;}
-.cg-muted{color:#8fa2b5;font-size:12px;}
-.cg-user-msg{max-width:72%;margin:0 0 18px auto;background:#eef4fb;border:1px solid #dce7f4;border-radius:12px;padding:12px 16px;color:var(--cg-ink);}
-.cg-notice{padding:8px 10px;border-radius:8px;background:#1a3a58;margin-bottom:6px;}
-.cg-notice.empty{color:#8ba3bb;font-size:12px;background:transparent;border:1px dashed #2c5a80;}
-
-/* streamlit containers */
-div[data-testid="stChatMessage"]{background:#fff;border:1px solid var(--cg-line);border-radius:14px;padding:14px 16px;box-shadow:0 8px 24px rgba(16,32,48,.06);}
-div[data-testid="stVerticalBlockBorderWrapper"]{background:#fff;border-color:var(--cg-line) !important;border-radius:14px;}
-div[data-testid="stMetric"]{background:#fff;border:1px solid var(--cg-line);border-radius:12px;padding:14px 16px;}
-div[data-testid="stChatInput"]{border-radius:14px;}
-</style>
-"""
+@st.cache_data(ttl=15, show_spinner=False)
+def _cached_get(path: str, params_key: str, admin: bool, token: str) -> tuple[int, Any]:
+    """只读接口的短缓存：15 秒内重复导航不再重复请求。"""
+    return _perform_request(
+        "GET", path, token if admin else None, {"params": json.loads(params_key)}
+    )
 
 
-def api_request(method: str, path: str, admin: bool = False, **kwargs: Any) -> tuple[int, Any]:
-    """调用后端接口并统一处理连接错误。
+def _clear_cache() -> None:
+    """数据变更后立即失效只读缓存，避免看到旧数据。"""
+    _cached_get.clear()
 
-    Args:
-        method: HTTP 方法。
-        path: 以 /api 开头的接口路径。
-        admin: 是否附带 X-Admin-Token。
-        **kwargs: 传给 httpx 的请求参数。
 
-    Returns:
-        (状态码, 解析后的 JSON 或文本)；连接失败时状态码为 0。
-    """
+def _perform_request(
+    method: str, path: str, token: str | None, kwargs: dict[str, Any],
+) -> tuple[int, Any]:
+    """实际发送 HTTP 请求；缓存与直连共用。"""
     headers = dict(kwargs.pop("headers", {}) or {})
-    token = st.session_state.get("admin_token")
-    if admin and token:
+    if token:
         headers["X-Admin-Token"] = token
     if headers:
         kwargs["headers"] = headers
@@ -127,6 +108,30 @@ def api_request(method: str, path: str, admin: bool = False, **kwargs: Any) -> t
         return 0, {"detail": f"无法连接后端 {API_BASE_URL}：{exc}"}
 
 
+def api_request(method: str, path: str, admin: bool = False, **kwargs: Any) -> tuple[int, Any]:
+    """调用后端接口并统一处理连接错误。
+
+    Args:
+        method: HTTP 方法。
+        path: 以 /api 开头的接口路径。
+        admin: 是否附带 X-Admin-Token。
+        **kwargs: 传给 httpx 的请求参数。
+
+    Returns:
+        (状态码, 解析后的 JSON 或文本)；连接失败时状态码为 0。
+    """
+    token = st.session_state.get("admin_token")
+    # 仅对无副作用、无额外请求头参数的 GET 走短缓存，写操作保持实时。
+    cacheable = method == "GET" and set(kwargs) <= {"params"}
+    if cacheable:
+        params = kwargs.get("params") or {}
+        return _cached_get(path, json.dumps(params, sort_keys=True, default=str), admin, token or "")
+    result = _perform_request(method, path, token if admin else None, kwargs)
+    if method != "GET":
+        _clear_cache()
+    return result
+
+
 def campus_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
     """校园页面统一复用后端地址、令牌和异常处理。"""
     status, data = api_request(method, path, **kwargs)
@@ -142,6 +147,11 @@ def campus_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
 
 def render_sources(citations: list[dict[str, Any]]) -> None:
     """按文件归并已通过校验的块，保留正文中的原始编号。"""
+    st.markdown(
+        '<div class="cg-source-panel"><div class="cg-source-heading">参考出处 '
+        '<span class="cg-source-meta">/ SOURCES</span></div>',
+        unsafe_allow_html=True,
+    )
     groups: dict[str, list[dict[str, Any]]] = {}
     for block in citations:
         key = block.get("doc_id") or block.get("source_url") or block["doc_title"]
@@ -149,13 +159,21 @@ def render_sources(citations: list[dict[str, Any]]) -> None:
     for blocks in groups.values():
         first = blocks[0]
         indices = " ".join(f'[{b["idx"]}]' for b in blocks)
-        with st.expander(f'{first["doc_title"]} · {indices}'):
+        with st.expander(f'{first["doc_title"]} · {indices}', expanded=True):
             for block in blocks:
                 page = f'第 {block["page"]} 页' if block.get("page") else "原文"
-                st.caption(f'[{block["idx"]}] {page}  {block.get("section_path", "")}')
-                st.text(block["snippet"])
+                st.markdown(
+                    f'<div class="cg-source-meta">[{block["idx"]}] {page} · '
+                    f'{html.escape(block.get("section_path", ""))}</div>',
+                    unsafe_allow_html=True,
+                )
+                st.markdown(
+                    f'<blockquote class="cg-source-block">{html.escape(block["snippet"])}</blockquote>',
+                    unsafe_allow_html=True,
+                )
             if first.get("source_url"):
                 st.caption(first["source_url"])
+    st.markdown('</div>', unsafe_allow_html=True)
 
 
 def offline_answer(reason: str) -> dict[str, Any]:
@@ -230,9 +248,10 @@ def stream_ask(query: str, collector: dict[str, Any]) -> Iterator[str]:
 
 
 def run_pending_question(query: str) -> None:
-    """流式渲染一条待回答的问题，结束后把完整回答卡片存入会话。"""
+    """流式渲染回答，结束后重绘为与历史一致的档案卡片。"""
     collector: dict[str, Any] = {}
     with st.chat_message("assistant"):
+        render_assistant_identity()
         # Plain text keeps Markdown/HTML from restructuring unfinished tokens in the DOM.
         output = st.empty()
         accumulated = ""
@@ -246,8 +265,9 @@ def run_pending_question(query: str) -> None:
             message = _message_from_response(final)
         if accumulated != message["answer"]:
             output.text(message["answer"])
-        render_answer(message, len(st.session_state.messages), include_answer=False)
     st.session_state.messages.append({"role": "assistant", "content": message})
+    # 结束后按完整卡片重绘，保证正文、状态与出处顺序一致。
+    st.rerun()
 
 
 def submit_question(query: str) -> None:
@@ -260,17 +280,40 @@ def submit_question(query: str) -> None:
 
 
 def render_topbar(page: str) -> None:
-    """渲染页面顶部的面包屑。"""
+    """渲染纸张式面包屑和真实页面状态标记。"""
     st.markdown(
         f"""<div class="cg-topbar">
         <div class="cg-crumb">校园百事通 / <b>{page}</b></div>
+        <div class="cg-topbar-status">桂林电子科技大学</div>
         </div>""",
         unsafe_allow_html=True,
     )
 
 
-def render_answer(message: dict[str, Any], msg_idx: int, include_answer: bool = True) -> None:
-    """渲染一张助手回答卡片：结论、步骤、清单、出处、追问与反馈。"""
+def render_page_head(kicker: str, title: str, description: str = "") -> None:
+    """使用印章色眉题、宋体标题和短说明建立页面层级。"""
+    st.markdown(
+        f'<div class="cg-page-kicker">{html.escape(kicker)}</div>'
+        f'<div class="cg-page-title">{html.escape(title)}</div>'
+        + (f'<div class="cg-page-desc">{html.escape(description)}</div>' if description else ""),
+        unsafe_allow_html=True,
+    )
+
+
+def render_assistant_identity() -> None:
+    """回答卡片的品牌头，流式与历史回放共用。"""
+    st.markdown(
+        """<div class="cg-assistant-head">
+        <div class="cg-assistant-seal">百</div>
+        <div><div class="cg-assistant-name">校园百事通</div>
+        <div class="cg-assistant-sub">依据已收录资料回答，标注可核实出处</div></div>
+        </div>""",
+        unsafe_allow_html=True,
+    )
+
+
+def render_answer_meta(message: dict[str, Any]) -> None:
+    """置信度、路由与耗时。"""
     conf = message.get("confidence") or {}
     level = conf.get("level", "medium")
     level_label = {"high": "依据充分", "medium": "依据部分", "low": "没有把握"}.get(level, "依据部分")
@@ -282,99 +325,117 @@ def render_answer(message: dict[str, Any], msg_idx: int, include_answer: bool = 
     head = f"办事 · {matter_name}" if matter_name else route_label
     latency = message.get("latency_ms") or 0
     st.markdown(
-        f"""<div class="cg-meta"><span class="cg-badge {level}">{level_label}</span>
-        <span>{head}</span><span class="cg-muted">· {latency} ms</span></div>""",
+        f"""<div class="cg-meta"><span class="cg-badge {html.escape(level)}">{html.escape(level_label)}</span>
+        <span>{html.escape(head)}</span><span class="cg-muted">· {int(latency)} ms</span></div>""",
         unsafe_allow_html=True,
     )
 
-    if include_answer:
-        st.markdown(message.get("answer", ""))
 
-    steps = message.get("steps") or []
-    if steps:
-        st.markdown('<div class="cg-section">办理步骤</div>', unsafe_allow_html=True)
-        for i, step in enumerate(steps, 1):
-            st.markdown(f"{i}. {step}")
-
-    checklist = message.get("checklist") or []
-    if checklist:
-        st.markdown('<div class="cg-section">材料清单（点击可勾选）</div>', unsafe_allow_html=True)
-        for j, item in enumerate(checklist):
-            name = item.get("item", "") if isinstance(item, dict) else str(item)
-            where = item.get("where", "") if isinstance(item, dict) else ""
-            done = bool(item.get("done", False)) if isinstance(item, dict) else False
-            cols = st.columns([0.42, 0.58])
-            with cols[0]:
-                st.checkbox(name, value=done, key=f"chk_{msg_idx}_{j}")
-            with cols[1]:
-                if where:
-                    st.caption(where)
-
+def render_answer(message: dict[str, Any], msg_idx: int, include_answer: bool = True) -> None:
+    """渲染一张档案式回答卡片：品牌头、正文、状态，右栏为出处。"""
+    render_assistant_identity()
     citations = message.get("citations") or []
-    if citations:
-        st.markdown('<div class="cg-section">出处</div>', unsafe_allow_html=True)
-        render_sources(citations)
+    columns = st.columns([1.62, 1] if citations else [1], gap="large")
+    with columns[0]:
+        if include_answer:
+            st.markdown(message.get("answer", ""))
+        render_answer_meta(message)
 
-    problems = message.get("problems") or []
-    if problems:
-        reasons = [
-            str(p.get("reason", p)) if isinstance(p, dict) else str(p)
-            for p in problems[:3]
-        ]
-        st.warning("引用校验发现：" + "；".join(reasons))
+        steps = message.get("steps") or []
+        if steps:
+            st.markdown('<div class="cg-section">办理步骤 / STEPS</div>', unsafe_allow_html=True)
+            for i, step in enumerate(steps, 1):
+                st.markdown(f"**{i:02d}**　{step}")
 
-    followups = message.get("followups") or []
-    if followups:
-        st.markdown('<div class="cg-section">你可以接着问</div>', unsafe_allow_html=True)
-        cols = st.columns(min(3, len(followups)))
-        for j, question in enumerate(followups):
-            with cols[j % len(cols)]:
+        checklist = message.get("checklist") or []
+        if checklist:
+            st.markdown('<div class="cg-section">材料清单 / CHECKLIST</div>', unsafe_allow_html=True)
+            for j, item in enumerate(checklist):
+                name = item.get("item", "") if isinstance(item, dict) else str(item)
+                where = item.get("where", "") if isinstance(item, dict) else ""
+                done = bool(item.get("done", False)) if isinstance(item, dict) else False
+                c1, c2 = st.columns([0.42, 0.58])
+                with c1:
+                    st.checkbox(name, value=done, key=f"chk_{msg_idx}_{j}")
+                with c2:
+                    if where:
+                        st.caption(where)
+
+        problems = message.get("problems") or []
+        if problems:
+            reasons = [
+                str(p.get("reason", p)) if isinstance(p, dict) else str(p)
+                for p in problems[:3]
+            ]
+            st.warning("引用校验发现：" + "；".join(reasons))
+
+        followups = message.get("followups") or []
+        if followups:
+            st.markdown('<div class="cg-section">你可以接着问 / FOLLOW UP</div>', unsafe_allow_html=True)
+            for j, question in enumerate(followups):
                 if st.button(question, key=f"fu_{msg_idx}_{j}", width="stretch"):
                     submit_question(question)
                     st.rerun()
 
-    msg_id = message.get("msg_id")
-    if msg_id:
-        st.caption("这条回答对你有帮助吗？")
-        vote_cols = st.columns([1, 1, 5])
-        feedback_key = f"feedback_{msg_id}"
-        if vote_cols[0].button("👍 有帮助", key=f"up_{msg_id}"):
-            status, result = api_request("POST", "/api/feedback", json={"msg_id": msg_id, "rating": "up"})
-            st.session_state[feedback_key] = "已收到反馈" if status == 200 else f"提交失败：{result}"
-        if vote_cols[1].button("👎 没帮助", key=f"down_{msg_id}"):
-            st.session_state[f"feedback_comment_for_{msg_id}"] = True
-        if st.session_state.get(f"feedback_comment_for_{msg_id}"):
-            comment = st.text_input("可选：告诉我们哪里需要改进", key=f"comment_{msg_id}", max_chars=1000)
-            if st.button("提交反馈", key=f"send_feedback_{msg_id}"):
-                status, result = api_request(
-                    "POST", "/api/feedback", json={"msg_id": msg_id, "rating": "down", "comment": comment}
-                )
+        msg_id = message.get("msg_id")
+        if msg_id:
+            st.caption("这条回答对你有帮助吗？")
+            vote_cols = st.columns([1, 1, 5])
+            feedback_key = f"feedback_{msg_id}"
+            if vote_cols[0].button("有帮助", key=f"up_{msg_id}"):
+                status, result = api_request("POST", "/api/feedback", json={"msg_id": msg_id, "rating": "up"})
                 st.session_state[feedback_key] = "已收到反馈" if status == 200 else f"提交失败：{result}"
-                st.session_state[f"feedback_comment_for_{msg_id}"] = False
-        if st.session_state.get(feedback_key):
-            st.caption(st.session_state[feedback_key])
+            if vote_cols[1].button("没帮助", key=f"down_{msg_id}"):
+                st.session_state[f"feedback_comment_for_{msg_id}"] = True
+            if st.session_state.get(f"feedback_comment_for_{msg_id}"):
+                comment = st.text_input("可选：告诉我们哪里需要改进", key=f"comment_{msg_id}", max_chars=1000)
+                if st.button("提交反馈", key=f"send_feedback_{msg_id}"):
+                    status, result = api_request(
+                        "POST", "/api/feedback", json={"msg_id": msg_id, "rating": "down", "comment": comment}
+                    )
+                    st.session_state[feedback_key] = "已收到反馈" if status == 200 else f"提交失败：{result}"
+                    st.session_state[f"feedback_comment_for_{msg_id}"] = False
+            if st.session_state.get(feedback_key):
+                st.caption(st.session_state[feedback_key])
+    if citations:
+        with columns[1]:
+            render_sources(citations)
 
 
 def render_chat() -> None:
     """渲染对话页。"""
     render_topbar("对话")
     if not st.session_state.messages:
+        hero_left, hero_right = st.columns([1.35, .75], gap="large")
+        with hero_left:
+            st.markdown(
+                """<div class="cg-page-kicker">GUET NANNING · CAMPUS GUIDE</div>
+                <div class="cg-page-title" style="font-size:42px;margin-top:15px">校园里的事，<br>问个明白。</div>
+                <div class="cg-page-desc" style="margin-top:13px">一份回答，一份依据。<br>报销、补卡、缓考，都可以直接问。</div>""",
+                unsafe_allow_html=True,
+            )
+        with hero_right:
+            st.markdown(CAMPUS_ILLUSTRATION, unsafe_allow_html=True)
+        prompt = st.chat_input("想问什么校园事务？")
+        if prompt:
+            submit_question(prompt)
+            st.rerun()
         st.markdown(
-            """<div class="cg-hero"><h2>我是校园百事通</h2>
-            <p>像问学长一样问校园事务：差旅报销、校园卡补办、缓考申请。
-            每条回答都能点回原文，没有依据时会直接说不知道。</p></div>""",
+            '<div class="cg-section">常见问题 / QUICK QUESTIONS</div>', unsafe_allow_html=True,
+        )
+        with st.container(key="suggest"):
+            for i, (topic, desc, question) in enumerate(SUGGESTIONS):
+                c1, c2, c3 = st.columns([.55, 1.25, 7.2], gap="small")
+                c1.caption(f"0{i + 1}")
+                c2.markdown(f"**{topic}**")
+                if c3.button(question, key=f"sug_{i}", width="stretch"):
+                    submit_question(question)
+                    st.rerun()
+        st.markdown(
+            '<div class="cg-source-meta">只依据已收录资料回答 · 每个有效来源均可展开查看</div>',
             unsafe_allow_html=True,
         )
-        st.markdown('<div class="cg-section">试试这样问</div>', unsafe_allow_html=True)
-        cols = st.columns(3)
-        for i, (title, desc, question) in enumerate(SUGGESTIONS):
-            with cols[i % 3]:
-                with st.container(border=True):
-                    st.markdown(f"**{title}**")
-                    st.caption(desc)
-                    if st.button("问一问", key=f"sug_{i}", width="stretch"):
-                        submit_question(question)
-                        st.rerun()
+        return
 
     for idx, message in enumerate(st.session_state.messages):
         if message["role"] == "user":
@@ -390,7 +451,7 @@ def render_chat() -> None:
     if pending:
         run_pending_question(pending)
 
-    prompt = st.chat_input("问点什么…… 例如：校园卡丢了去哪补？")
+    prompt = st.chat_input("继续提问……")
     if prompt:
         submit_question(prompt)
         st.rerun()
@@ -414,7 +475,7 @@ def _submit_sop_step(value: str) -> None:
 
 
 def render_guide() -> None:
-    """渲染真实办事向导：逐项追问、回退、取消和完成清单。"""
+    """渲染分栏进度、当前问题与完成清单。"""
     render_topbar("办事向导")
     state = st.session_state.get("guide_state")
     if not state or state.get("status") == "cancelled":
@@ -422,67 +483,95 @@ def render_guide() -> None:
         return
 
     if state.get("status") == "active":
-        if st.button("返回事项宫格", icon=":material/arrow_back:", help="取消当前向导"):
+        head, action = st.columns([6, 1.5])
+        with head:
+            st.markdown('<div class="cg-page-kicker">TRAVEL / SOP · 进行中</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="cg-page-title">{html.escape(state["matter_name"])}</div>', unsafe_allow_html=True)
+        if action.button("取消办理", key="sop_cancel_top"):
             api_request("POST", f"/api/sop/{state['session_id']}/cancel")
             st.session_state.guide_state = None
             st.rerun()
-        st.info(state["draft_notice"])
-        st.markdown(f"**{state['matter_name']}**")
-        st.write(state.get("ask") or "请继续提供信息。")
-        answer = st.text_input("你的回答", key=f"sop_answer_{state['session_id']}_{state.get('current_slot')}")
-        c1, c2, c3 = st.columns([2, 1, 1])
-        if c1.button("提交回答", type="primary", disabled=not answer.strip()):
-            _submit_sop_step(answer)
-            st.rerun()
-        if c2.button("上一步", disabled=not state.get("slots")):
-            _submit_sop_step("上一步")
-            st.rerun()
-        if c3.button("重来", icon=":material/restart_alt:", disabled=not state.get("slots")):
-            _submit_sop_step("重来")
-            st.rerun()
+        progress, content = st.columns([.88, 2.12], gap="large")
+        with progress.container(border=True):
+            total = len(state.get("slots", {})) + len(state.get("missing_slots", []))
+            done = len(state.get("slots", {}))
+            st.markdown("**办理进度 / PROGRESS**")
+            st.metric("当前进度", f"{min(done + 1, max(total, 1))} / {max(total, 1)}")
+            slots = state.get("slots", {})
+            missing = state.get("missing_slots", [])
+            for key, value in slots.items():
+                st.markdown(f"✓ **{key}**")
+                st.caption(value)
+            for key in missing:
+                st.markdown(f"○ {key}")
+            st.divider()
+            st.caption("已收集信息仅用于本次办理会话。")
+        with content.container(border=True):
+            st.markdown('<div class="cg-page-kicker">当前问题 / CURRENT STEP</div>', unsafe_allow_html=True)
+            st.markdown(f"### {state.get('ask') or '请继续提供信息。'}")
+            st.caption("只填写办理必需的信息；如不确定，可以按步骤回退。")
+            answer = st.text_input("你的回答", key=f"sop_answer_{state['session_id']}_{state.get('current_slot')}")
+            c1, c2, c3 = st.columns([1.5, 1, 1])
+            if c1.button("提交回答", type="primary", disabled=not answer.strip(), width="stretch"):
+                _submit_sop_step(answer)
+                st.rerun()
+            if c2.button("上一步", disabled=not state.get("slots"), width="stretch"):
+                _submit_sop_step("上一步")
+                st.rerun()
+            if c3.button("重来", disabled=not state.get("slots"), width="stretch"):
+                _submit_sop_step("重来")
+                st.rerun()
+            st.warning(state["draft_notice"])
         error = st.session_state.pop("guide_error", None)
         if error:
             st.error(error)
-        if state.get("slots"):
-            with st.expander("已提供的信息"):
-                for key, value in state["slots"].items():
-                    st.write(f"- **{key}**：{value}")
         return
 
-    st.success(f"{state['matter_name']}：信息已收集完成。")
+    st.markdown('<div class="cg-page-kicker">SOP · COMPLETE</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="cg-page-title">{html.escape(state["matter_name"])} · 办理清单</div>', unsafe_allow_html=True)
+    st.success("信息已收集完成，请核对下面的步骤和清单。")
     st.warning(state["draft_notice"])
-    st.markdown("#### 办理步骤")
-    for index, step in enumerate(state.get("steps", []), 1):
-        st.markdown(f"{index}. {step}")
-    st.markdown("#### 材料清单")
-    for index, item in enumerate(state.get("checklist", [])):
-        c1, c2 = st.columns([0.45, 0.55])
-        c1.checkbox(item["item"], key=f"guide_{state['session_id']}_{index}")
-        c2.caption(item["where"])
-    st.caption(f"办理地点：{state.get('office') or '资料未提供'}｜时限：{state.get('deadline') or '资料未提供'}")
+    left, right = st.columns([1, 1], gap="large")
+    with left.container(border=True):
+        st.markdown('<div class="cg-section">办理步骤 / STEPS</div>', unsafe_allow_html=True)
+        for index, step in enumerate(state.get("steps", []), 1):
+            st.markdown(f"**{index:02d}**　{step}")
+        st.caption(f"办理地点：{state.get('office') or '资料未提供'}")
+        st.caption(f"办理时限：{state.get('deadline') or '资料未提供'}")
+    with right.container(border=True):
+        st.markdown('<div class="cg-section">材料清单 / CHECKLIST</div>', unsafe_allow_html=True)
+        for index, item in enumerate(state.get("checklist", [])):
+            c1, c2 = st.columns([.5, .5])
+            c1.checkbox(item["item"], key=f"guide_{state['session_id']}_{index}")
+            c2.caption(item["where"])
     export = [state["matter_name"], state["draft_notice"], "", "办理步骤："]
     export.extend(f"{i}. {step}" for i, step in enumerate(state.get("steps", []), 1))
     export += ["", "材料清单："]
     export.extend(f"- [ ] {item['item']}：{item['where']}" for item in state.get("checklist", []))
-    st.download_button("导出清单", "\n".join(export), file_name=f"{state['matter_id']}-清单.txt", mime="text/plain")
-    if st.button("返回事项宫格"):
+    done_actions, _ = st.columns([1.2, 4])
+    done_actions.download_button("导出清单", "\n".join(export), file_name=f"{state['matter_id']}-清单.txt", mime="text/plain", width="stretch")
+    if st.button("返回事项列表"):
         st.session_state.guide_state = None
         st.rerun()
 
 
 def render_admin_overview() -> None:
     """管理后台 · 概览：知识库规模、模型状态与后端健康。"""
+    render_page_head(
+        "ADMIN · OVERVIEW", "运行概览",
+        "知识库、服务与检索链路的当前状态；这里的数值均来自本地实际运行环境。",
+    )
     health_status, health = api_request("GET", "/api/health")
     stats_status, stats = api_request("GET", "/api/stats")
     cols = st.columns(4)
     if stats_status == 200 and isinstance(stats, dict):
         latency = stats.get("avg_latency_ms")
-        cols[0].metric("文档数", stats.get("docs", "—"))
-        cols[1].metric("知识块", stats.get("chunks", "—"))
-        cols[2].metric("平均响应", f"{latency} ms" if latency else "—")
-        cols[3].metric("模型", "DeepSeek" if stats.get("llm") else "抽取模式")
+        cols[0].metric("有效文档", stats.get("docs", "—"), help="知识库当前收录的文档数")
+        cols[1].metric("知识块", stats.get("chunks", "—"), help="切块后进入索引的块数")
+        cols[2].metric("平均响应", f"{latency} ms" if latency else "—", help="近期问答的平均耗时")
+        cols[3].metric("对话模型", "DeepSeek" if stats.get("llm") else "抽取模式")
     else:
-        for col, label in zip(cols, ("文档数", "知识块", "平均响应", "模型")):
+        for col, label in zip(cols, ("有效文档", "知识块", "平均响应", "对话模型")):
             col.metric(label, "—")
 
     c1, c2 = st.columns(2)
@@ -510,6 +599,10 @@ def render_admin_overview() -> None:
 
 def render_admin_kb() -> None:
     """管理后台 · 知识库管理：上传、元数据、重建、文档与切块。"""
+    render_page_head(
+        "ADMIN · KNOWLEDGE BASE", "知识库管理",
+        "上传资料后补充发布部门与生效日期；入库任务会在后台异步完成。",
+    )
     st.markdown('<div class="cg-section">上传资料</div>', unsafe_allow_html=True)
     st.caption("支持 .pdf / .docx / .txt / .md；部门与生效日期必填，标题留空自动提取。")
     uploaded = st.file_uploader(
@@ -623,14 +716,39 @@ def render_admin_kb() -> None:
 
 def render_admin_tasks() -> None:
     """管理后台 · 入库任务。"""
-    st.markdown('<div class="cg-section">入库任务</div>', unsafe_allow_html=True)
-    if st.button("刷新任务"):
+    render_page_head(
+        "ADMIN · INGEST JOBS", "入库任务",
+        "查看每份资料的处理进度、结果和耗时。",
+    )
+    st.markdown('<div class="cg-section">任务列表 / JOBS</div>', unsafe_allow_html=True)
+    if st.button("刷新任务", key="tasks_refresh"):
+        _clear_cache()
         st.rerun()
     status, data = api_request("GET", "/api/admin/tasks", admin=True)
     if status == 200 and isinstance(data, dict):
         tasks = data.get("tasks", [])
         if tasks:
-            st.dataframe(tasks, width="stretch", hide_index=True)
+            st.dataframe(
+                [
+                    {
+                        "文件": task.get("file") or "—",
+                        "标题": task.get("title") or "—",
+                        "状态": task.get("status") or "—",
+                        "进度": int(task.get("progress") or 0),
+                        "创建时间": task.get("created_at") or "—",
+                        "完成时间": task.get("finished_at") or "—",
+                        "说明": task.get("message") or "",
+                    }
+                    for task in tasks
+                ],
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "进度": st.column_config.ProgressColumn(
+                        "进度", min_value=0, max_value=100, format="%d%%"
+                    ),
+                },
+            )
         else:
             st.info("还没有入库任务。上传文档后这里会显示解析与建索引进度。")
     elif status == 401:
@@ -685,6 +803,10 @@ def _notice_form_fields(prefix: str, notice: dict[str, Any] | None, doc_options:
 
 def render_admin_notices() -> None:
     """管理后台 · 通知管理：发布、编辑、上线/下线、置顶、删除。"""
+    render_page_head(
+        "ADMIN · NOTICES", "通知管理",
+        "发布校务通知，设置分类、置顶与截止日期；过期通知会自动从前台隐藏。",
+    )
     doc_status, doc_data = api_request("GET", "/api/docs")
     doc_options: dict[str, str] = {}
     if doc_status == 200 and isinstance(doc_data, dict):
@@ -785,12 +907,35 @@ def render_admin_notices() -> None:
 
 
 def render_admin_eval() -> None:
-    """管理后台 · 评测看板：四个指标、三组对照与消融实验。"""
-    st.markdown('<div class="cg-section">评测看板</div>', unsafe_allow_html=True)
+    """管理后台 · 评测看板：按批次切换四个指标、三组对照与消融实验。"""
+    render_page_head(
+        "ADMIN · EVALUATION", "评测看板",
+        "题库与知识库规模、检索消融对照与引用校验通过率。",
+    )
     status, data = api_request("GET", "/api/eval/summary")
     if status != 200 or not isinstance(data, dict):
         st.error(f"无法读取评测汇总：{status} {data}")
         return
+
+    runs = data.get("available_runs") or []
+    current = data.get("run_id")
+    if len(runs) > 1:
+        choice = st.selectbox(
+            "评测批次",
+            runs,
+            index=runs.index(current) if current in runs else 0,
+            format_func=lambda run: f"{_run_label(run)}",
+            key="eval_run_select",
+            help="按运行开始时间排列，默认展示最新一批。",
+        )
+        if choice != current:
+            status, data = api_request("GET", "/api/eval/summary", params={"run": choice})
+            if status != 200 or not isinstance(data, dict):
+                st.error(f"无法读取该批次：{status} {data}")
+                return
+    elif current:
+        st.caption(f"当前批次：{_run_label(current)}")
+
     if not data.get("available"):
         st.info("还没有评测结果。运行下面命令后会在这里显示指标：")
         st.code(
@@ -800,6 +945,7 @@ def render_admin_eval() -> None:
         st.caption("评测集基于 3 篇示例文档，属于基线评测；正式资料到位后需重新出题。")
         return
 
+    st.markdown('<div class="cg-section">本批概览 / SUMMARY</div>', unsafe_allow_html=True)
     meta = data.get("run_meta") or {}
     st.caption(
         f"生成于 {data.get('generated_at')}｜{data.get('total_questions')} 题｜"
@@ -815,18 +961,29 @@ def render_admin_eval() -> None:
             {
                 "组别": item["label"],
                 "题数": item["questions"],
-                "出处命中率": f"{item['cite_hit_rate']:.1%}",
-                "答案正确率": f"{item['answer_correct_rate']:.1%}" if item.get("answer_questions") else "—",
-                "拒答正确率": f"{item['refuse_correct_rate']:.1%}" if item.get("refuse_questions") else "—",
-                "引用校验通过率": f"{item['citation_pass_rate']:.1%}" if item.get("citation_pass_rate") is not None else "—",
-                "平均延迟": f"{item['avg_latency_ms']} ms",
+                "答案正确率": round(float(item.get("answer_correct_rate") or 0) * 100, 2) if item.get("answer_questions") else None,
+                "出处命中率": round(float(item.get("cite_hit_rate") or 0) * 100, 2),
+                "拒答正确率": round(float(item.get("refuse_correct_rate") or 0) * 100, 2) if item.get("refuse_questions") else None,
+                "引用校验通过率": (
+                    round(float(item["citation_pass_rate"]) * 100, 2)
+                    if item.get("citation_pass_rate") is not None else None
+                ),
+                "平均延迟（ms）": item["avg_latency_ms"],
                 "p95延迟": f"{item.get('p95_latency_ms', 0)} ms",
                 "请求错误": item.get("request_errors", 0),
                 "降级回答": item.get("degraded_answers", 0),
             }
             for item in group
         ]
-        st.dataframe(rows, width="stretch", hide_index=True)
+        st.dataframe(
+            rows, width="stretch", hide_index=True,
+            column_config={
+                name: st.column_config.ProgressColumn(
+                    name, min_value=0, max_value=100, format="%.2f%%"
+                )
+                for name in ("答案正确率", "出处命中率", "拒答正确率", "引用校验通过率")
+            },
+        )
 
     compare_rag = data.get("compare_rag") or []
     full = next((item for item in compare_rag if item["mode"] == ""), None)
@@ -839,7 +996,12 @@ def render_admin_eval() -> None:
     _group_table("三组对照：有检索 / 无检索 / 无引用要求", compare_rag)
     _group_table("三组对照：混合召回 / 仅BM25 / 仅向量", data.get("compare_recall") or [])
     _group_table("消融实验", data.get("ablation") or [])
-    st.caption("答案达标需覆盖题库人工标注的全部原子要点；无引用要求组不计算引用校验通过率。请求错误与成功响应中的抽取式降级分开统计。逐题明细见 eval/results/per_question.csv。")
+    run_id = data.get("run_id")
+    detail = f"eval/results/{run_id}/per_question.csv" if run_id else "eval/results/per_question.csv"
+    st.caption(
+        "答案达标需覆盖题库人工标注的全部原子要点；无引用要求组不计算引用校验通过率。"
+        f"请求错误与成功响应中的抽取式降级分开统计。本批逐题明细见 {detail}。"
+    )
 
 
 def _format_size(size: int) -> str:
@@ -852,8 +1014,23 @@ def _format_size(size: int) -> str:
     return f"{value:.1f} GB"
 
 
+def _run_label(run_id: str) -> str:
+    """把 20261213_012219 显示为 2026-12-13 01:22:19，格式异常时原样返回。"""
+    try:
+        day, clock = run_id.split("_", 1)
+        if len(day) != 8 or len(clock) != 6:
+            return run_id
+        return f"{day[:4]}-{day[4:6]}-{day[6:]} {clock[:2]}:{clock[2:4]}:{clock[4:]}"
+    except ValueError:
+        return run_id
+
+
 def render_admin_logs() -> None:
     """管理后台 · 日志管理：查看、筛选、搜索与删除按日日志。"""
+    render_page_head(
+        "ADMIN · LOGS", "日志管理",
+        "按日期、级别和关键词定位运行记录；日志文件按保留期限自动清理。",
+    )
     st.markdown('<div class="cg-section">日志管理</div>', unsafe_allow_html=True)
     notice = st.session_state.pop("log_notice", None)
     if notice:
@@ -875,6 +1052,7 @@ def render_admin_logs() -> None:
     cols[3].metric("最近文件", files[0]["date"] if files else "—")
     st.caption(f"日志目录：{data.get('directory')}")
     if st.button("刷新", key="logs_refresh"):
+        _clear_cache()
         st.rerun()
     if not files:
         st.info("还没有日志文件。")
@@ -945,21 +1123,30 @@ def render_admin() -> None:
     admin_page = st.session_state.get("admin_page", "概览")
     render_topbar(f"管理后台 / {admin_page}")
     if not st.session_state.get("admin_ok", False):
-        st.markdown('<div class="cg-section">管理员登录</div>', unsafe_allow_html=True)
-        st.caption("学生端无需登录；管理端负责知识库、校园内容、通知和评测。")
-        password = st.text_input("管理端口令", type="password")
-        if st.button("进入管理后台"):
-            status, data = api_request("POST", "/api/admin/login", json={"password": password})
-            if status == 200 and isinstance(data, dict):
-                st.session_state.admin_token = data.get("token")
-                st.session_state.admin_ok = True
-                st.rerun()
-            elif status == 503:
-                st.error("后端未配置 ADMIN_PASSWORD，请在 .env 设置后重启服务。")
-            elif status == 401:
-                st.error("管理员口令错误。")
-            else:
-                st.error(f"登录失败：{status or '连接失败'} {data}")
+        intro, login = st.columns([1.15, 1], gap="large")
+        with intro:
+            render_page_head(
+                "ADMIN · CAMPUS DESK", "校园事务管理",
+                "管理端负责知识库、校园内容、通知与评测。学生端无需登录即可使用。",
+            )
+            st.markdown(CAMPUS_ILLUSTRATION, unsafe_allow_html=True)
+        with login.container(border=True):
+            st.markdown('<div class="cg-page-kicker">SIGN IN</div>', unsafe_allow_html=True)
+            st.markdown("### 管理员登录")
+            st.caption("请使用管理端口令进入工作台。")
+            password = st.text_input("管理端口令", type="password")
+            if st.button("进入管理后台", type="primary", width="stretch"):
+                status, data = api_request("POST", "/api/admin/login", json={"password": password})
+                if status == 200 and isinstance(data, dict):
+                    st.session_state.admin_token = data.get("token")
+                    st.session_state.admin_ok = True
+                    st.rerun()
+                elif status == 503:
+                    st.error("后端未配置 ADMIN_PASSWORD，请在 .env 设置后重启服务。")
+                elif status == 401:
+                    st.error("管理员口令错误。")
+                else:
+                    st.error(f"登录失败：{status or '连接失败'} {data}")
         return
 
     if admin_page == "概览":
@@ -981,7 +1168,8 @@ def render_admin() -> None:
 def _render_brand(subtitle: str) -> None:
     """渲染侧栏品牌区。"""
     st.sidebar.markdown(
-        f'<div class="cg-brand">校园百事通<span>{subtitle}</span></div>',
+        f'<div class="cg-brand-row"><div class="cg-seal">百</div>'
+        f'<div class="cg-brand">校园百事通<span>{html.escape(subtitle)}</span></div></div>',
         unsafe_allow_html=True,
     )
 
@@ -1038,6 +1226,32 @@ def _show_all_notices_dialog() -> None:
             _render_notice_body(item)
 
 
+def render_notice_center() -> None:
+    """移动端可直达的通知阅读页；桌面侧栏仍保留通知对话框。"""
+    render_topbar("通知阅读")
+    render_page_head("NOTICE · CAMPUS BULLETIN", "最近通知", "校务安排与服务提醒，按分类查看。")
+    category = st.segmented_control(
+        "通知分类", ["全部", *NOTICE_CATEGORIES], default="全部",
+        key="notice_center_category", label_visibility="collapsed",
+    )
+    params: dict[str, Any] = {"limit": 100}
+    if category and category != "全部":
+        params["category"] = category
+    status, data = api_request("GET", "/api/notices", params=params)
+    if status != 200 or not isinstance(data, dict):
+        st.error("通知服务暂不可用，请稍后重试。")
+        return
+    items = data.get("notices", [])
+    if not items:
+        st.info("这个分类下暂时没有通知。")
+        return
+    for item in items:
+        with st.container(border=True):
+            st.caption(_notice_meta_line(item))
+            st.markdown(f"### {item.get('title', '')}")
+            _render_notice_body(item)
+
+
 def _render_sidebar_notices() -> None:
     """侧栏通知：最新 3 条，点击看详情，底部进入全部通知。"""
     status, data = api_request("GET", "/api/notices", params={"limit": 3})
@@ -1060,7 +1274,7 @@ def _render_sidebar_notices() -> None:
 
 def render_main_sidebar() -> None:
     """渲染用户导航与最近通知。"""
-    _render_brand("桂电南宁研究院 · 智能向导")
+    _render_brand("桂林电子科技大学 · 智能向导")
     if st.sidebar.button("＋ 新对话", width="stretch", type="primary"):
         st.session_state.messages = []
         st.session_state.page = "对话"
@@ -1089,7 +1303,7 @@ def render_main_sidebar() -> None:
 
 def render_admin_sidebar() -> None:
     """管理后台侧栏：返回主界面 + 后台模块导航。"""
-    _render_brand("管理后台 · 知识库与评测")
+    _render_brand("管理后台 · 校园事务")
     if st.sidebar.button("← 返回主界面", width="stretch"):
         st.session_state.view = "main"
         st.session_state.page = "对话"
@@ -1127,9 +1341,25 @@ def render_sidebar() -> None:
         render_main_sidebar()
 
 
+def render_mobile_nav() -> None:
+    """窄屏固定底栏；只在用户端显示，宽屏由 CSS 隐藏。"""
+    if st.session_state.get("view") == "admin":
+        return
+    with st.container(key="mobile-nav"):
+        columns = st.columns(5)
+        pages = [("对话", "对话"), ("向导", "办事向导"), ("速查", "校园速查"), ("生活", "校园生活"), ("通知", "通知阅读")]
+        for column, (label, page) in zip(columns, pages):
+            active = st.session_state.page == page
+            if column.button(label, key=f"mnav_{page}", width="stretch",
+                             type="primary" if active else "secondary"):
+                st.session_state.page = page
+                st.rerun()
+
+
 def main() -> None:
     """启动 Streamlit 应用。"""
-    st.set_page_config(page_title="校园百事通", layout="wide", initial_sidebar_state="expanded")
+    # auto：宽屏展开侧栏，窄屏自动收起，避免遮挡主内容。
+    st.set_page_config(page_title="校园百事通", layout="wide", initial_sidebar_state="auto")
     st.markdown(CSS, unsafe_allow_html=True)
     st.session_state.setdefault("view", "main")
     st.session_state.setdefault("page", "对话")
@@ -1151,8 +1381,11 @@ def main() -> None:
     elif page in CAMPUS_PAGES:
         render_topbar(page)
         render_campus(CAMPUS_PAGES[page], campus_request)
+    elif page == "通知阅读":
+        render_notice_center()
     else:
         render_chat()
+    render_mobile_nav()
 
 
 if __name__ == "__main__":

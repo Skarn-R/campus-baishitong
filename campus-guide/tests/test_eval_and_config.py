@@ -239,13 +239,16 @@ def test_config_reads_env_at_call_time(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_eval_summary_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "eval_results_dir", lambda: tmp_path / "no-runs")
     monkeypatch.setattr(config, "eval_summary_path", lambda: tmp_path / "missing.json")
     body = client.get("/api/eval/summary").json()
     assert body["available"] is False
     assert body["compare_rag"] == []
+    assert body["available_runs"] == []
 
 
 def test_eval_summary_reads_results(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """旧版扁平结果仍可读取，作为没有时间目录时的回退。"""
     path = tmp_path / "summary.json"
     path.write_text(json.dumps({
         "generated_at": "2026-12-08T01:00:00",
@@ -261,14 +264,58 @@ def test_eval_summary_reads_results(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         "compare_recall": [],
         "ablation": [],
     }, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(config, "eval_results_dir", lambda: tmp_path / "no-runs")
     monkeypatch.setattr(config, "eval_summary_path", lambda: path)
     body = client.get("/api/eval/summary").json()
     assert body["available"] is True
+    assert body["run_id"] is None
     assert body["total_questions"] == 30
     assert body["compare_rag"][0]["label"] == "完整系统"
     assert body["compare_rag"][0]["citation_pass_rate"] is None
     assert body["compare_rag"][0]["p95_latency_ms"] == 6500
     assert body["run_meta"]["model"] == "deepseek-chat"
+
+
+def _write_run(base: Path, run_id: str, total: int) -> None:
+    """在结果根目录下写一个最小可读的批次。"""
+    folder = base / run_id
+    folder.mkdir(parents=True)
+    (folder / "summary.json").write_text(json.dumps({
+        "generated_at": "2026-12-13T01:47:31",
+        "total_questions": total,
+        "run_meta": {"model": "deepseek-v4.1-flash"},
+        "compare_rag": [],
+        "compare_recall": [],
+        "ablation": [],
+    }, ensure_ascii=False), encoding="utf-8")
+
+
+def test_eval_summary_switches_between_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """默认取最新批次，显式 run 可切换，未知批次返回 404。"""
+    _write_run(tmp_path, "20261211_222903", 30)
+    _write_run(tmp_path, "20261213_012219", 42)
+    monkeypatch.setattr(config, "eval_results_dir", lambda: tmp_path)
+
+    latest = client.get("/api/eval/summary").json()
+    assert latest["run_id"] == "20261213_012219"
+    assert latest["available_runs"] == ["20261213_012219", "20261211_222903"]
+    assert latest["total_questions"] == 42
+
+    older = client.get("/api/eval/summary", params={"run": "20261211_222903"}).json()
+    assert older["run_id"] == "20261211_222903"
+    assert older["total_questions"] == 30
+
+    assert client.get("/api/eval/summary", params={"run": "20260101_000000"}).status_code == 404
+
+
+def test_eval_summary_ignores_non_run_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """目录名不符合时间格式或缺少 summary.json 时不计入批次列表。"""
+    _write_run(tmp_path, "20261213_012219", 30)
+    (tmp_path / "full_20261213_012219").mkdir()
+    (tmp_path / "notes").mkdir()
+    monkeypatch.setattr(config, "eval_results_dir", lambda: tmp_path)
+    body = client.get("/api/eval/summary").json()
+    assert body["available_runs"] == ["20261213_012219"]
 
 
 def test_refusal_detection_uses_answer_marker() -> None:

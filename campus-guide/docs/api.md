@@ -260,8 +260,12 @@
 
 ## 22. `GET /api/eval/summary` · 横切·评测运维
 
-读取 `eval/results/summary.json`（由 `eval/run_eval.py` 生成）。文件不存在时仍返回 200，
-`available=false`。字段：`available`、`generated_at`、`total_questions`、`run_meta`、
+读取 `eval/results/<YYYYMMDD_HHMMSS>/summary.json`（由 `eval/run_eval.py` 按批次生成）。
+可选查询参数 `run` 指定批次；省略时返回最新一批。没有时间目录时回退到旧的扁平
+`eval/results/summary.json`。任何结果都不存在时仍返回 200，`available=false`；
+指定了不存在的批次返回 `404`。
+
+字段：`available`、`run_id`、`available_runs[]`（按时间倒序）、`generated_at`、`total_questions`、`run_meta`、
 `compare_rag[]`、`compare_recall[]`、`ablation[]`；每组指标含 `mode`、`label`、
 `questions`、`answered`、`answer_questions`、`refuse_questions`、`cite_hit_rate`、
 `answer_correct_rate`、`refuse_correct_rate`、`citation_pass_rate`、`avg_latency_ms`、

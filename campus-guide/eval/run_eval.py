@@ -417,7 +417,7 @@ def _write_report(
 def run_eval(
     api_base: str,
     questions_path: Path,
-    out_dir: Path,
+    out_dir: Path | None = None,
     mode: str = "compare",
     limit: int | None = None,
     only_mode: str | None = None,
@@ -430,7 +430,7 @@ def run_eval(
     Args:
         api_base: 后端基地址。
         questions_path: 评测集 CSV 路径。
-        out_dir: 结果输出目录。
+        out_dir: 结果输出目录；省略时按本次开始时间生成 `eval/results/YYYYMMDD_HHMMSS/`。
         mode: all（全部组）、compare（两组对照）或 ablation（消融）。
         limit: 只跑前 N 题，用于冒烟。
         only_mode: 只跑指定模式，取值 full 或 ABLATION 名称。
@@ -463,6 +463,8 @@ def run_eval(
             unique_modes.append(item)
 
     started_at = datetime.now()
+    if out_dir is None:
+        out_dir = ROOT / "eval" / "results" / started_at.strftime("%Y%m%d_%H%M%S")
     rows: list[dict[str, Any]] = []
     with httpx.Client(timeout=timeout) as client:
         for ablation in unique_modes:
@@ -579,7 +581,10 @@ def run_eval(
     (out_dir / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    _write_report(REPORT_PATH, metrics, rows, meta)
+    # 每次结果写入自己的时间目录，并在 eval/report.md 保留最新一份副本。
+    report_path = out_dir / "report.md"
+    _write_report(report_path, metrics, rows, meta)
+    REPORT_PATH.write_text(report_path.read_text(encoding="utf-8"), encoding="utf-8")
     return summary
 
 
@@ -591,7 +596,10 @@ def main(argv: list[str] | None = None) -> int:
     if not default_questions.is_absolute():
         default_questions = ROOT / default_questions
     parser.add_argument("--questions", type=Path, default=default_questions)
-    parser.add_argument("--out", type=Path, default=ROOT / "eval/results")
+    parser.add_argument(
+        "--out", type=Path, default=None,
+        help="结果目录；省略时写入 eval/results/<本次开始时间>/",
+    )
     parser.add_argument("--mode", choices=("all", "compare", "ablation"), default="all")
     parser.add_argument("--limit", type=int, default=None, help="只跑前 N 题")
     parser.add_argument(

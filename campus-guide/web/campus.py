@@ -22,29 +22,6 @@ def _matching_items(category: dict, query: str) -> list[dict]:
     ]
 
 
-_STYLE = """
-<style>
-.cg-directory{overflow-wrap:anywhere;color:var(--cg-ink);line-height:1.65}
-.cg-directory h3{font-size:18px;padding:0;margin:0 0 4px;color:var(--cg-pri)}
-.cg-directory .intro,.cg-directory .place{color:var(--cg-ink2);font-size:14px}
-.cg-directory .intro{margin-bottom:10px}
-.cg-directory .entry{padding:13px 0;border-bottom:1px solid #dce3eb}
-.cg-directory .copy{white-space:pre-wrap;font-size:15px}
-.cg-directory .cg-badge{display:inline-block;vertical-align:middle;margin-left:6px}
-.cg-quick .entry{display:flex;align-items:baseline;gap:18px}
-.cg-quick .identity{flex:0 0 32%;min-width:0}
-.cg-quick .copy{flex:1;min-width:0}
-.cg-life{max-width:780px;margin:0 auto}
-.cg-life h3{color:#176752;border-left:4px solid #35846e;padding-left:10px}
-.cg-life .entry{padding:19px 0}
-.cg-life .identity strong{font-size:18px}
-.cg-life .place{color:#286854;margin:4px 0}
-.cg-life .copy{margin-top:6px;line-height:1.9}
-@media(max-width:760px){.cg-quick .entry{display:block}.cg-quick .copy{margin-top:5px}}
-</style>
-"""
-
-
 def _render_group(section: str, group: dict, items: list[dict]) -> None:
     rows = [f'<section class="cg-directory cg-{section}"><h3>{escape(group["name"])}</h3>']
     if group["description"]:
@@ -65,7 +42,18 @@ def _render_group(section: str, group: dict, items: list[dict]) -> None:
 def render_campus(section: str, request: _Request) -> None:
     """按后台栏目生成分类栏，当前分类和关键词共同筛选条目。"""
     prefix = f"campus_{section}"
-    st.subheader(_SECTIONS[section])
+    quick = section == "quick"
+    kicker, desc = (
+        ("QUICK LOOKUP · CAMPUS DIRECTORY", "电话、窗口、开放时间与楼栋，按分类直接查。")
+        if quick else
+        ("CAMPUS LIFE · LOCAL GUIDE", "拍照、吃饭与新生采购，按专题一路读下去。")
+    )
+    st.markdown(
+        f'<div class="cg-page-kicker">{kicker}</div>'
+        f'<div class="cg-page-title">{_SECTIONS[section]}</div>'
+        f'<div class="cg-page-desc">{desc}</div>',
+        unsafe_allow_html=True,
+    )
     try:
         categories = request("GET", f"/api/campus/{section}")["categories"]
     except RuntimeError as exc:
@@ -75,8 +63,6 @@ def render_campus(section: str, request: _Request) -> None:
     if not categories:
         st.info("暂无分类。")
         return
-    st.html(_STYLE)
-    quick = section == "quick"
     names = {"": "全部" if quick else "全部专题", **{g["id"]: g["name"] for g in categories}}
     key = f"{prefix}_filter"
     if st.session_state.get(key) not in names:
@@ -154,6 +140,12 @@ def _edit(rows: list[dict], row: dict | None, key: str, *, category: bool) -> st
 
 def render_campus_admin(request: _Request) -> None:
     """每次保存一个分类或条目，提交打开表单时的完整版本。"""
+    st.markdown(
+        '<div class="cg-page-kicker">ADMIN · CAMPUS CONTENT</div>'
+        '<div class="cg-page-title">校园内容管理</div>'
+        '<div class="cg-page-desc">维护速查与生活专题的分类和条目；示例内容请保留示例标识。</div>',
+        unsafe_allow_html=True,
+    )
     section = st.radio("栏目", list(_SECTIONS), format_func=_SECTIONS.get, horizontal=True,
                        key="campus_admin_section")
     prefix = f"campus_admin_{section}"

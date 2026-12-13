@@ -163,6 +163,11 @@ def eval_summary_path() -> Path:
     return Path(_get("EVAL_SUMMARY_PATH", "eval/results/summary.json"))
 
 
+def eval_results_dir() -> Path:
+    """评测结果根目录；每次运行在其下写入 YYYYMMDD_HHMMSS 时间目录。"""
+    return Path(_get("EVAL_RESULTS_DIR", "eval/results"))
+
+
 # ---- 运行时 ----
 def log_level() -> str:
     return _get("LOG_LEVEL", "INFO").upper()

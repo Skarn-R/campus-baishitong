@@ -437,6 +437,10 @@ class EvalSummaryResponse(BaseModel):
     """评测汇总；本地没有运行结果时 available 为 False。"""
 
     available: bool
+    run_id: str | None = None
+    """本次展示的批次目录名，如 20261213_012219；旧版扁平结果为空。"""
+    available_runs: list[str] = Field(default_factory=list)
+    """本地可选的批次，按时间倒序。"""
     generated_at: str | None = None
     total_questions: int = 0
     run_meta: dict[str, Any] = Field(default_factory=dict)
