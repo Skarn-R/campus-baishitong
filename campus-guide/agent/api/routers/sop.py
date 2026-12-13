@@ -54,6 +54,7 @@ def list_matters() -> MatterListResponse:
         matters.append({
             "id": matter["id"],
             "name": matter["name"],
+            "description": matter["description"],
             "aliases": matter["aliases"],
             "draft_notice": matter["draft_notice"],
             "source_title": matter["source_title"],

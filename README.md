@@ -5,7 +5,7 @@
 问一句“差旅费报销要多久内提交”，系统从校园制度文件里检索依据、逐句标注出处、给出置信度，材料不足时直接拒答而不是猜。办事类问题（报销、校园卡补办、缓考）走多轮向导，逐个槽位问清后输出步骤与材料清单。
 
 - 后端：Python 3.11 + FastAPI + Chroma + BM25
-- 前端：Streamlit（对话 / 办事向导 / 管理后台）
+- 前端：Streamlit（对话 / 办事向导 / 校园速查 / 校园生活 / 管理后台）
 - 模型：DeepSeek（未配置 Key 时自动降级为抽取式回答，仍可演示）
 
 ---
@@ -34,7 +34,7 @@ campus-guide/
 ├── retrieval/    检索层：嵌入、双路召回、RRF、重排、引用校验
 ├── agent/        编排层：意图路由、生成、会话、办事状态机、工具、接口
 │   └── api/      ← 接口包（按业务域拆分的 router）
-├── web/          入口层：Streamlit 三页主界面 + 六模块管理后台
+├── web/          入口层：Streamlit 五页主界面 + 七模块管理后台
 ├── eval/         评测：题库、评估脚本、报告
 ├── data/         原始资料、解析文本、知识块、评测集、运行时数据
 ├── docs/         接口契约 api.md、架构说明 architecture.md
@@ -96,7 +96,9 @@ web/app.py  ──HTTP──▶  agent/api/  ──▶  agent/{router,generate,s
 
 **注意**：当前 YAML 内容基于项目示例资料，页面已醒目标注“示例草稿，非学校正式规定”；地点、电话、标准一律写“资料未提供”，不猜。
 
-### 3.4 工具、通知、反馈
+### 3.4 校园内容、工具、通知与反馈
+
+- 校园速查与校园生活：通过分类宫格查看条目，支持按分类名、简介、标题、地点或内容搜索。数据独立保存在 SQLite（默认 `data/campus.sqlite3`），不参与问答检索。带“示例”标记的内容不代表正式校园信息。
 
 - 天气：`GET /api/tools/weather?city=南宁` 调用 Open-Meteo，免 Key；网络/超时/数据异常均结构化降级为 `available=false`，不伪造数据。城市必填，不默认校区。
 - 校历 / 电话 / 空教室：数据源待确认，接口返回 `501`。
@@ -105,7 +107,9 @@ web/app.py  ──HTTP──▶  agent/api/  ──▶  agent/{router,generate,s
 
 ### 3.5 管理后台
 
-登录后侧栏切换为六模块：概览 / 知识库管理 / 通知管理 / 入库任务 / 评测看板 / 日志管理。
+登录后侧栏切换为七模块：概览 / 知识库管理 / 通知管理 / 校园内容管理 / 入库任务 / 评测看板 / 日志管理。
+
+- 校园内容管理：按栏目增删改分类和条目、标记示例，删除前需确认。版本冲突时重新加载后再编辑。
 
 - 认证：`ADMIN_PASSWORD` 明文或优先使用的 scrypt `ADMIN_PASSWORD_HASH`，登录换取内存 token（默认 8 小时），后续请求带 `X-Admin-Token`；同 IP 连续 10 次失败锁定 15 分钟。
 - 限流：问答每 IP 令牌桶 20 次/分钟。
@@ -122,7 +126,7 @@ web/app.py  ──HTTP──▶  agent/api/  ──▶  agent/{router,generate,s
 ## 四、接口总览
 
 Base URL：`http://127.0.0.1:8000`，交互文档 <http://127.0.0.1:8000/docs>。
-共 **25 个唯一路径 / 29 个操作**，完整字段见 [docs/api.md](campus-guide/docs/api.md)。
+共 **27 个唯一路径 / 31 个操作**，完整字段见 [docs/api.md](campus-guide/docs/api.md)。
 
 ### 4.1 运维
 
@@ -139,7 +143,7 @@ Base URL：`http://127.0.0.1:8000`，交互文档 <http://127.0.0.1:8000/docs>�
 | POST | `/api/search` | 混合检索，返回知识块与分数 |
 | POST | `/api/ask` | 问答主入口；`stream=true` 走 SSE，`ablation` 用于评测消融 |
 
-SSE 事件序：`meta → citations → delta* → final`，出错为 `error`。
+SSE 事件序：`meta → delta* → citations? → final`，出错为 `error`。正文流式输出后，只有存在通过校验的引用才发送一次 `citations`。展示答案和出处以 `final` 为准，不把检索候选当作引用。
 
 ### 4.3 办事向导
 
@@ -195,7 +199,16 @@ SSE 事件序：`meta → citations → delta* → final`，出错为 `error`。
 | DELETE | `/api/admin/logs` | 清空全部日志 |
 | GET | `/api/eval/summary` | 评测汇总，无结果时 `available=false` |
 
-### 4.9 后端代码组织
+### 4.9 校园内容
+
+`section` 为 `quick`（校园速查）或 `life`（校园生活）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/campus/{section}` | 公开读取栏目版本、分类及条目 |
+| PUT | `/api/admin/campus/{section}` | 需 `X-Admin-Token`，携带 `revision` 整栏保存；版本冲突返回 409 |
+
+### 4.10 后端代码组织
 
 接口不再堆在单个文件里，`agent/api/` 按业务域拆分：
 
@@ -214,6 +227,7 @@ agent/api/
     ├── tools.py    工具
     ├── kb.py       知识库管理
     ├── notices.py  通知
+    ├── campus.py   校园速查与校园生活
     ├── auth.py     管理认证
     ├── logs.py     日志管理
     └── eval.py     评测汇总
@@ -259,7 +273,7 @@ python server.py
 
 ## 六、当前状态
 
-- 测试：73 项 pytest 全部通过（契约、冒烟、知识库、检索、通知、向导、工具、反馈、日志、评测、路由守卫）。
+- 测试：在 `campus-guide/` 运行 `python -m pytest -q`（契约、冒烟、知识库、检索、校园内容、通知、向导、工具、反馈、日志、评测、路由守卫）。
 - 知识库：3 篇示例文档 / 16 个知识块，Chroma 1.5.9。
 - 最近一次完整评测（2026-12-11 22:29—23:03，30 题 × 7 模式 = 210 条）：完整系统答案要点达标率 **83.33%**、出处命中率 **91.67%**、拒答正确率 **83.33%**、引用校验通过率 **76.67%**、平均延迟 **7582 ms**；仅 BM25 与仅向量组达标率同为 83.33%，比完整系统延迟低 1.6—2.2 秒。本批 0 请求错误、仅 1 条抽取式降级，可作为**本次基线**；详见 [评测报告](campus-guide/eval/report.md)。
 
@@ -269,7 +283,6 @@ python server.py
 - 办事事项 YAML 与 30 道评测题都基于示例资料，正式校园资料到位后需复核并扩题。
 - 校历 / 电话 / 空教室工具待确认数据源，仍返回 501。
 - 会话与管理员 token 存在进程内存，服务重启即失效；多进程部署需换共享存储。
-- Docker 镜像尚未在本机完成构建验证。
 - 手机端自适应未实测。
 
 ---

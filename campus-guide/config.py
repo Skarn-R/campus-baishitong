@@ -49,6 +49,26 @@ def llm_temperature() -> float:
     return _float("LLM_TEMPERATURE", 0.2)
 
 
+def llm_max_concurrency() -> int:
+    return max(1, _int("LLM_MAX_CONCURRENCY", 4))
+
+
+def llm_queue_timeout() -> float:
+    return min(300.0, max(0.0, _float("LLM_QUEUE_TIMEOUT", 5.0)))
+
+
+def llm_timeout() -> float:
+    return min(600.0, max(0.01, _float("LLM_TIMEOUT", 60.0)))
+
+
+def llm_max_retries() -> int:
+    return min(5, _int("LLM_MAX_RETRIES", 2))
+
+
+def llm_retry_backoff() -> float:
+    return min(30.0, max(0.01, _float("LLM_RETRY_BACKOFF", 1.0)))
+
+
 # ---- 嵌入模型 ----
 def embedding_provider() -> str:
     """嵌入实现选择：hash（默认，本地字符哈希）或 bge（本地语义模型）。"""
@@ -129,6 +149,10 @@ def parsed_dir() -> Path:
 
 def chunks_path() -> Path:
     return _path("CHUNKS_PATH", "data/chunks.jsonl")
+
+
+def campus_db_path() -> Path:
+    return _path("CAMPUS_DB_PATH", "data/campus.sqlite3")
 
 
 def eval_path() -> Path:

@@ -86,6 +86,10 @@ Windows 服务管理：双击 `manage.bat` 可选择启动 / 停止 / 检查状�
 | `REFUSE_SCORE` | `0.15` | 低于该分数判定无依据 |
 | `ADMIN_PASSWORD` / `ADMIN_PASSWORD_HASH` | 空 | 至少配一个；哈希优先，公网建议只配哈希 |
 | `LOG_LEVEL` / `LOG_DIR` / `LOG_RETENTION_DAYS` | INFO / logs / 14 | 日志级别、目录与保留天数 |
+| `CAMPUS_DB_PATH` | `data/campus.sqlite3` | 校园速查和校园生活的 SQLite 文件，首次访问各栏目时从 `kb/campus_samples.json` 初始化 |
+| `LLM_MAX_CONCURRENCY` / `LLM_QUEUE_TIMEOUT` | 4 / 5 | 单进程同时访问模型的上限、每次排队等待秒数 |
+| `LLM_TIMEOUT` | 60 | 每次模型调用的时间预算（秒），含排队与退避 |
+| `LLM_MAX_RETRIES` / `LLM_RETRY_BACKOFF` | 2 / 1 | 首字输出前遇上游 429 的额外重试次数、指数退避基数（秒），同时遵循 Retry-After |
 | `API_BASE_URL` | `http://127.0.0.1:8000` | 前端连接的后端地址 |
 
 安全阈值是代码固定值，不通过环境变量调整：问答每 IP 令牌桶 20 次/分钟；管理员登录同 IP 失败 10 次锁定 15 分钟。
@@ -94,9 +98,10 @@ Windows 服务管理：双击 `manage.bat` 可选择启动 / 停止 / 检查状�
 
 ## 5. 前端
 
-- 主界面三页：对话 / 办事向导 / 管理后台；进后台后侧栏切换为六模块导航（概览 / 知识库管理 / 通知管理 / 入库任务 / 评测看板 / 日志管理），可“返回主界面”。
-- 对话为流式输出：先显示出处，再逐字显示正文，结束后补置信度与出处卡片。
-- 左侧「演示模式」：关闭时全部走真实 HTTP；开启后用 `web/demo_data.py` 的本地示例数据，并跳过管理员登录门禁。演示数据只用于界面验收，不代表真实后端数据。
+- 主界面：对话 / 办事向导 / 校园速查 / 校园生活 / 管理后台。所有页面通过 HTTP 访问后端，进入后台需登录。
+- 对话先流式显示正文；仅在存在通过校验的引用时发送一次 `citations`。最终正文、出处与置信度以 `final` 为准。
+- 校园速查与校园生活：点击分类查看详情，也可按分类名称、简介、条目标题、地点或内容搜索。标有“示例”的信息仅供参考。
+- 后台：概览 / 知识库管理 / 通知管理 / 校园内容管理 / 入库任务 / 评测看板 / 日志管理。进入「校园内容管理」后，选择栏目即可维护分类和条目、标记示例；删除需确认，遇到版本冲突请重新加载后再编辑。
 - 主题在 `.streamlit/config.toml`（主色 `#1F4E79`），已关闭 Streamlit 使用统计。
 
 ---
@@ -108,13 +113,17 @@ Windows 服务管理：双击 `manage.bat` 可选择启动 / 停止 / 检查状�
 .venv\Scripts\python.exe -m compileall -q .
 ```
 
-`pyproject.toml` 已设置 `testpaths = ["tests"]` 与 `pythonpath = ["."]`，测试须在 `campus-guide/` 下运行。当前 73 项全部通过。
+`pyproject.toml` 已设置 `testpaths = ["tests"]` 与 `pythonpath = ["."]`，测试须在 `campus-guide/` 下运行。
 
-`tests/test_api_routers.py` 会校验：各业务域 router 都已注册、都有分组标签、接口总量仍为 25 个唯一路径 / 29 个操作。拆分或新增接口后必须让它保持通过。
+`tests/test_api_routers.py` 会校验：各业务域 router 都已注册、都有分组标签、接口总量为 27 个唯一路径 / 31 个操作。拆分或新增接口后必须让它保持通过。
 
 ---
 
 ## 7. 评测
+
+专项回归与原有基线分开运行。`python -m eval.run_special` 通过 HTTP 使用 `eval/special_questions.json`，按同一份回答对照旧规则与分项评分，结果写入 `eval/results/special/` 下的独立目录。该命令会发起模型请求。专项题按主题定位、数字与同义表述匹配、分项引用及文档标题判定，不代替人工语义核查。更换正式资料时需同步调整题目与预期标题。
+
+模型请求在 `llm_timing` 日志中记录等待、退避、首字和总耗时，以及尝试次数与结果。评测脚本的降级重试和客户端的上游 429 重试分别计数。流式正文开始后不再重发请求。
 
 题库在 `data/eval/questions.csv`，当前 30 题（single_hop 10 / cross_doc 6 / procedure 8 / refuse 6），基于 3 篇示例文档，属基线评测。脚本只走 HTTP 调 `/api/ask`，不 import 业务模块。
 
@@ -143,19 +152,7 @@ REM 正式：全部 7 种模式（约 20–30 分钟）
 
 ---
 
-## 8. Docker（仅后端）
-
-```bat
-docker compose up --build
-```
-
-Compose 只启动后端，前端仍用 `streamlit run` 单独启动。镜像尚未在本机完成构建验证。
-
-镜像不含运行时知识库，需在宿主机准备索引并按部署配置挂载数据目录；只读挂载只适用于问答，不适用上传/入库/禁用等管理操作。
-
----
-
-## 9. Chroma 向量库
+## 8. Chroma 向量库
 
 - 客户端 `chromadb 1.5.9`，`chroma --version` 显示的 1.4.4 是自带服务端组件版本，嵌入式使用以 `chromadb.__version__` 为准。
 - 持久化目录 `data/chroma`（`VECTOR_STORE_DIR`），已被 `.gitignore` 忽略，就是一个可拷贝的文件夹。
@@ -169,15 +166,15 @@ Compose 只启动后端，前端仍用 `streamlit run` 单独启动。镜像尚�
 
 ---
 
-## 10. 目录
+## 9. 目录
 
 ```text
 campus-guide/
-├── kb/           # 知识层：解析、清洗、切块、建库、文档治理、通知存储
+├── kb/           # 知识层：解析、清洗、切块、建库、文档治理、通知与校园内容存储
 ├── retrieval/    # 检索层：Chroma 客户端、嵌入、双路召回、重排、引用校验
 ├── agent/        # 编排层：路由、生成、会话、办事状态机、工具
-│   └── api/      # 接口包：models / common / security / ask_flow + routers/ 十个模块
-├── web/          # 入口层：Streamlit 主界面、管理后台与演示数据
+│   └── api/      # 接口包：models / common / security / ask_flow + routers/ 十一个模块
+├── web/          # 入口层：Streamlit 主界面和管理后台
 ├── eval/         # 评测脚本与报告
 ├── data/         # 原始文件、解析文本、评测集
 ├── docs/         # 接口契约与架构说明

@@ -135,6 +135,26 @@ class AnswerGenerator:
             "confidence": confidence,
         }
 
+    def _extract_sections(
+        self, chunks: list[SearchHit], sources: list[dict[str, object]], require_citations: bool,
+    ) -> GenerationResult:
+        """模型不可用时逐项抽取，未查到的项不影响其他项。"""
+        by_id = {chunk["chunk_id"]: i for i, chunk in enumerate(chunks, 1)}
+        sections: list[str] = []
+        used: set[int] = set()
+        for item in sources:
+            question = str(item["query"])
+            ids = item.get("chunk_ids")
+            indices = [by_id[key] for key in ids if key in by_id] if isinstance(ids, list) else []
+            result = self._extractive(question, [chunks[i - 1] for i in indices], require_citations=require_citations)
+            numbering = {i: indices[i - 1] for i in result["used"]}
+            used.update(numbering.values())
+            text = result["answer"]
+            if require_citations:
+                text = re.sub(r"\[(\d+)\]", lambda m: f"[{numbering[int(m[1])]}]" if int(m[1]) in numbering else "", text)
+            sections.append(f"{len(sections) + 1}. {text}")
+        return {"answer": "\n\n".join(sections), "used": sorted(used), "confidence": "medium" if used else "low"}
+
     def _messages(
         self,
         query: str,
@@ -147,6 +167,9 @@ class AnswerGenerator:
         retrieval_note = ""
         if subqueries and len(subqueries) > 1:
             retrieval_note = f"\n\n【检索拆分】\n已分别检索：{'；'.join(subqueries)}。请按原顺序逐项回答，每项只使用对应子问题的材料；某项材料不足时只对该项明确拒答，不要把其他子问题的材料用于补答。"
+            retrieval_note += "每个子问题独占一段，段首先写简短事项名称和冒号。对缺少依据的事项只写该事项名称和‘这个我暂时没查到相关规定’，不附编号，不省略任何一项。"
+            if require_citations:
+                retrieval_note += "每项中的事实句分别在句号前标注出处，不跨段共用。"
             if missing_subqueries:
                 retrieval_note += f"以下子问题未检索到足够依据，必须对这些子问题明确说明暂未查到，不得猜测：{'；'.join(missing_subqueries)}。"
             if subquery_sources:
@@ -293,16 +316,16 @@ class StreamedAnswer:
                 finished = True
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    '{"event": "llm_failed_fallback", "fallback": "extractive", "error": "%s", "detail": "%s"}',
+                    '{"event":"llm_failed_fallback","fallback":"%s","error":"%s"}',
+                    "truncated" if "".join(parts).strip() else "extractive",
                     type(exc).__name__,
-                    str(exc).replace('"', "'")[:200],
                 )
             answer = "".join(parts).strip()
             if finished and answer:
                 self.from_llm = True
                 self.result = {
                     "answer": answer,
-                    "used": cited_indices(answer) or [1],
+                    "used": cited_indices(answer),
                     "confidence": "medium",
                 }
                 return
@@ -312,15 +335,18 @@ class StreamedAnswer:
                 self.truncated = True
                 self.result = {
                     "answer": answer + "\n\n（回答中断，请重试）",
-                    "used": cited_indices(answer) or [1],
+                    "used": cited_indices(answer),
                     "confidence": "low",
                 }
                 return
-        fallback = generator._extractive(
-            self._query,
-            self._chunks,
-            missing_subqueries=self._missing_subqueries,
-            require_citations=self._require_citations,
-        )
+        if self._subquery_sources:
+            fallback = generator._extract_sections(self._chunks, self._subquery_sources, self._require_citations)
+        else:
+            fallback = generator._extractive(
+                self._query,
+                self._chunks,
+                missing_subqueries=self._missing_subqueries,
+                require_citations=self._require_citations,
+            )
         self.result = fallback
         yield fallback["answer"]

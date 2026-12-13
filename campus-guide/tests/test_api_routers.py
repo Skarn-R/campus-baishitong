@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 from agent.api import app
-from agent.api.routers import ask, auth, eval as eval_router, kb, logs, notices, ops, search, sop, tools
+from agent.api.routers import ask, auth, campus, eval as eval_router, kb, logs, notices, ops, search, sop, tools
 
 client = TestClient(app)
 
@@ -20,6 +20,7 @@ ROUTER_EXPECTATIONS = {
          "/api/docs/{doc_id}/chunks", "/api/docs/{doc_id}/disable"},
     ),
     "notices": (notices, {"/api/notices", "/api/admin/notices", "/api/admin/notices/{notice_id}"}),
+    "campus": (campus, {"/api/campus/{section}", "/api/admin/campus/{section}"}),
     "auth": (auth, {"/api/admin/login", "/api/admin/logout"}),
     "logs": (logs, {"/api/admin/logs", "/api/admin/logs/{name}"}),
     "eval": (eval_router, {"/api/eval/summary"}),
@@ -59,7 +60,7 @@ def test_operations_are_grouped_under_distinct_tags() -> None:
 
 
 def test_operation_count_is_stable() -> None:
-    """接口总数守卫：拆分前后都应为 29 个操作、25 个唯一路径。"""
+    """接口总数守卫：31 个操作、27 个唯一路径。"""
     spec = client.get("/openapi.json").json()
-    assert len(spec["paths"]) == 25
-    assert sum(len(operations) for operations in spec["paths"].values()) == 29
+    assert len(spec["paths"]) == 27
+    assert sum(len(operations) for operations in spec["paths"].values()) == 31

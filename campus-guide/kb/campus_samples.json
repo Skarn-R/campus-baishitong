@@ -1,0 +1,63 @@
+{
+  "quick": [
+    {
+      "id": "phone", "name": "常用电话", "description": "号码均为占位符，不可拨打。",
+      "items": [
+        {"id": "phone-teaching", "title": "教务咨询", "location": "教学服务中心（示例）", "content": "电话：0771-XXXXXXX。咨询课程安排、选课与考试。", "is_sample": true},
+        {"id": "phone-repairs", "title": "后勤报修", "location": "后勤服务站（示例）", "content": "电话：0771-XXXXXXX。报修前可准备楼栋、房间号和故障描述。", "is_sample": true}
+      ]
+    },
+    {
+      "id": "window", "name": "办事窗口", "description": "示例窗口及受理事项，实际安排以校方公告为准。",
+      "items": [
+        {"id": "window-student", "title": "学生事务窗口", "location": "综合楼一层 A 窗口（示例）", "content": "咨询在读证明和学籍信息变更。", "is_sample": true},
+        {"id": "window-card", "title": "校园卡服务窗口", "location": "综合楼一层 B 窗口（示例）", "content": "咨询校园卡挂失、补办和充值。", "is_sample": true}
+      ]
+    },
+    {
+      "id": "hours", "name": "营业时间", "description": "以下时段仅作示例，请核对场馆最新公告。",
+      "items": [
+        {"id": "hours-library", "title": "图书馆", "location": "图书馆阅览区（示例）", "content": "示例开放时间：周一至周日 08:00 至 22:00。", "is_sample": true},
+        {"id": "hours-canteen", "title": "食堂", "location": "学生食堂（示例）", "content": "示例供餐时间：早餐 07:00 至 09:00，午餐 11:00 至 13:00，晚餐 17:00 至 19:00。", "is_sample": true}
+      ]
+    },
+    {
+      "id": "calendar", "name": "校历", "description": "示例教学周，非正式校历。",
+      "items": [
+        {"id": "calendar-start", "title": "开学与报到", "location": "", "content": "示例：第 1 教学周前的周末报到，第 1 教学周周一开始上课。", "is_sample": true},
+        {"id": "calendar-exam", "title": "期末考试周", "location": "", "content": "示例：第 18 至 19 教学周为考试周，具体科目以考试通知为准。", "is_sample": true}
+      ]
+    },
+    {
+      "id": "building", "name": "楼栋", "description": "示例楼栋位置与用途，不作实际导航。",
+      "items": [
+        {"id": "building-teaching", "title": "教学楼", "location": "中心广场东侧（示例）", "content": "普通教室与多媒体教室集中区。", "is_sample": true},
+        {"id": "building-service", "title": "综合楼", "location": "中心广场北侧（示例）", "content": "一层设学生事务和校园卡服务窗口。", "is_sample": true}
+      ]
+    }
+  ],
+  "life": [
+    {
+      "id": "photo", "name": "拍照地点", "description": "示例取景点，拍摄时请避开他人正脸。",
+      "items": [
+        {"id": "photo-avenue", "title": "林荫道晨光", "location": "教学楼东侧步道（示例）", "content": "清晨利用树影和道路的延伸感拍一张校园全景。", "is_sample": true},
+        {"id": "photo-steps", "title": "毕业合影台阶", "location": "图书馆正门外（示例）", "content": "傍晚光线柔和，适合分排合影，注意留出通行空间。", "is_sample": true}
+      ]
+    },
+    {
+      "id": "food", "name": "食堂特色", "description": "示例档口与菜品，实际供应以现场为准。",
+      "items": [
+        {"id": "food-noodles", "title": "桂味粉铺", "location": "学生食堂一层 3 号档口（示例）", "content": "特色老友粉，酸笋与番茄搭配，喜欢清淡口味可先询问辣度。", "is_sample": true},
+        {"id": "food-rice", "title": "蒸香小厨", "location": "第二食堂二层 5 号档口（示例）", "content": "特色香菇滑鸡蒸饭，可搭配时蔬与例汤。", "is_sample": true}
+      ]
+    },
+    {
+      "id": "shopping", "name": "新生采购", "description": "示例店铺与采购建议，入住前先确认宿舍已有物品。",
+      "items": [
+        {"id": "shop-daily", "title": "小满生活超市", "location": "生活区商业街 1 号铺（示例）", "content": "可选购衣架、洗衣液、纸巾和洗漱用品。", "is_sample": true},
+        {"id": "shop-stationery", "title": "拾光文具店", "location": "教学楼西侧连廊 2 号铺（示例）", "content": "可选购文件袋、笔记本、中性笔等学习用品。", "is_sample": true},
+        {"id": "shop-bedding", "title": "暖居家纺", "location": "生活区商业街 6 号铺（示例）", "content": "选购床单、凉席和蚊帐前，先测量床铺尺寸。", "is_sample": true}
+      ]
+    }
+  ]
+}

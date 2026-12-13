@@ -6,7 +6,7 @@
 `/api/tools/{name}` 与 `/api/feedback` 已实现（weather 接入 Open-Meteo；calendar/contact/classroom 因数据源待确认仍返回 `501`）。
 请求与响应字段在此冻结；实现阶段不得擅自增删字段。
 
-共 25 个唯一路径 / 29 个操作。代码按业务域拆分在 `agent/api/routers/` 下（下表「路由模块」列），字段定义统一在 `agent/api/models.py`；`tests/test_api_routers.py` 会锁定路径与操作总数。
+共 27 个唯一路径 / 31 个操作。代码按业务域拆分在 `agent/api/routers/` 下（下表「路由模块」列），字段定义统一在 `agent/api/models.py`；`tests/test_api_routers.py` 会锁定路径与操作总数。
 
 | 路由模块 | 业务域 | 本章节 |
 |---|---|---|
@@ -20,6 +20,7 @@
 | `routers/sop.py` | 办事向导 | 21 |
 | `routers/eval.py` | 评测 | 22 |
 | `routers/logs.py` | 日志管理 | 23—26 |
+| `routers/campus.py` | 校园内容 | 27、28 |
 
 ## 通用约定
 
@@ -93,8 +94,9 @@
 错误：`400`（query 为空）；正常返回 `200`。未配置 DeepSeek Key 时自动走抽取式回答；
 检索无命中或最高分低于 `REFUSE_SCORE`（默认 0.15）时，回答会说明暂未查到相关规定，`citations` 为空；有弱命中时还会通过 `followups` 提供澄清建议。
 
-置信度由后端按引用校验计算，不再由模型自评：模型回答没有 `[n]` 或含“没查到”为 `low`；
-无校验问题为 `high`；问题句不超过一半为 `medium`；否则 `low`。抽取式回答沿用抽取式给出的档位。
+对于明确的并列提问，各子问题分别检索，过滤低于 `REFUSE_SCORE` 的块后轮流取材，按 `chunk_id` 去重。合并预算至少为每个子问题预留两个位置；可共享同一块，缺少证据时不拿其他事项的材料补答。
+
+整条拒答、无有效引用或回答中断时，默认问答置信度为 `low`。部分拒答保留已验证部分的引用，最高为 `medium`。完整回答仍结合可验证事实与校验问题判断置信度。
 
 ### 流式（`stream: true`）
 
@@ -103,12 +105,12 @@
 | 事件 | data | 说明 |
 |---|---|---|
 | `meta` | `{msg_id, route}` | 路由结果 |
-| `citations` | `Citation[]` | 检索到的出处，先于正文发送；拒答/闲聊/非法问题不发送 |
-| `delta` | `{text}` | 回答片段，可多次；全部拼接等于 `final.answer` |
+| `delta` | `{text}` | 回答片段，可多次 |
+| `citations` | `Citation[]` | 正文结束后仅发送实际引用且校验通过的块；没有合格块或拒答时不发送 |
 | `final` | 与 `stream=false` 的完整响应相同 | 含置信度与引用校验后的结果 |
 | `error` | `{detail}` | 生成过程出错，之后不再有 `final` |
 
-`stream=false`（默认）行为不变，评测脚本继续使用。
+`stream=false`（默认）与 `final` 共用同一筛选规则：`citations` 只包含正文实际引用且校验通过的块，完整拒答为空。部分拒答只保留有依据部分的出处。`delta` 是临时文本，最终正文清除未获验证的编号，客户端须以 `final.answer` 替换临时文本。`idx` 对应正文 `[n]`，可能不连续，不能按列表下标重新编号。客户端按 `doc_id` 分组，不限制文件数。
 
 ## 3. `GET /api/tools/{name}` · 工具层
 
@@ -254,7 +256,7 @@
 
 ## 21. `GET /api/matters`、`POST /api/sop/start`、`POST /api/sop/{session_id}/step`、`POST /api/sop/{session_id}/cancel` · 办事向导
 
-事项列表返回三个 YAML 事项。`/api/sop/start` 请求 `{matter_id, session_id?}`，返回 `SOPResponse`（新建/复用 session_id、当前问题、缺失槽位、草稿提示）。step 请求 `{session_id, value}`；输入“上一步”回退，输入“重来”重置，输入“取消/退出”或“换话题”终止。完成后返回 steps、checklist、office、deadline。会话暂存内存，服务重启后清空。事项文件基于旧版项目示例资料，明确标注草稿，不构成正式校规。
+事项列表 `matters[]` 返回 YAML 配置的 `id`、`name`、`description`（卡片简介）、`aliases`、`draft_notice` 与 `source_title`。`/api/sop/start` 请求 `{matter_id, session_id?}`，返回 `SOPResponse`（新建/复用 session_id、当前问题、缺失槽位、草稿提示）。step 请求 `{session_id, value}`；输入“上一步”回退，输入“重来”重置，输入“取消/退出”或“换话题”终止。完成后返回 steps、checklist、office、deadline。会话暂存内存，服务重启后清空。事项文件基于旧版项目示例资料，明确标注草稿，不构成正式校规。
 
 ## 22. `GET /api/eval/summary` · 横切·评测运维
 
@@ -286,6 +288,33 @@
 ## 26. `DELETE /api/admin/logs` · 日志（管理）
 
 清空全部日志文件。响应：`{ok, deleted}`。错误：`401`、`503`。
+
+## 27. `GET /api/campus/{section}` · 校园内容（公开）
+
+`section` 仅支持 `quick`（校园速查）和 `life`（校园生活）。返回当前栏目版本及按展示顺序排列的分类和条目，例如：
+
+```json
+{
+  "revision": "8bbc7c49170a40f0988aba2aebe070f1",
+  "categories": [{
+    "id": "phone", "name": "常用电话", "description": "号码仅作示例。",
+    "items": [{
+      "id": "phone-teaching", "title": "教务咨询", "location": "教学服务中心（示例）",
+      "content": "电话：0771-XXXXXXX。", "is_sample": true
+    }]
+  }]
+}
+```
+
+首次读取某栏目时从 `kb/campus_samples.json` 初始化，所有初始条目均为示例（`is_sample=true`），非正式校方信息。内容独立保存到 SQLite（默认 `data/campus.sqlite3`，可用 `CAMPUS_DB_PATH` 指定），不接入问答或工具。
+
+## 28. `PUT /api/admin/campus/{section}` · 校园内容（管理）
+
+需 `X-Admin-Token`。请求体为上节完整结构，必须带回读取该栏目时的 `revision`。按数组顺序替换整个栏目，未提交的分类或条目会删除；空数组表示清空，不会自动恢复示例。成功返回 `200` 和保存后的完整结构（含新 `revision`）。两个栏目独立更新。
+
+所有字段必传，不接收额外字段；字符串去首尾空白后校验。`revision` 为 1 至 128 字符的不透明版本号；每栏至多 50 个分类，每分类至多 100 条。两种 `id` 均为 1 至 64 位英文字母、数字、下划线或短横线，分类 ID 和条目 ID 分别在整个栏目内唯一。`name` 1 至 50 字符，`description` 至多 300，`title` 1 至 100，`location` 至多 200，`content` 1 至 5000；`is_sample` 必须是布尔值。
+
+错误：`401` 令牌缺失或无效；`503` 未配置管理口令；`422` 栏目名或数据校验失败；`409` 版本冲突，未写入，需重新 GET 并核对变更后再提交。
 
 ## 内部模块契约
 

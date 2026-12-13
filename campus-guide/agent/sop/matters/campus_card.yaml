@@ -1,5 +1,6 @@
 id: campus_card
 name: 校园卡补办
+description: 确认挂失状态，核对补卡证件与办理步骤。
 aliases: [校园卡补办, 校园卡, 饭卡, 丢卡, 补卡]
 source_title: 旧版 app/data/matters.json（示例配置）
 draft_notice: "⚠️ 以下流程来自项目示例配置草稿，不是学校正式规定。服务入口、地点和费用未核实，请先向学校卡务部门确认。"

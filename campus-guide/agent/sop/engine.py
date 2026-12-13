@@ -24,6 +24,7 @@ class MaterialSpec(TypedDict):
 class MatterSpec(TypedDict):
     id: str
     name: str
+    description: str
     aliases: list[str]
     slots: list[SlotSpec]
     steps: list[str]
@@ -84,6 +85,7 @@ class SOPEngine:
         return {
             "id": str(data["id"]),
             "name": str(data["name"]),
+            "description": str(data.get("description") or ""),
             "aliases": [str(item) for item in data["aliases"]],
             "slots": data["slots"],
             "steps": [str(item) for item in data["steps"]],

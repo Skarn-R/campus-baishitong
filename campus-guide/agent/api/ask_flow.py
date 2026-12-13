@@ -14,6 +14,7 @@ import config
 from agent.api import common
 from agent.api.models import Citation, CitationProblemOut, Confidence
 from agent.generate import cited_indices
+from retrieval.cite import CitationProblem, is_refusal, verified_indices
 from retrieval.text import split_sentences
 
 INVALID_ANSWER = "这个我不能帮你处理，请换一个校园事务相关的问题。"
@@ -69,8 +70,32 @@ def split_coordinated_query(query: str) -> list[str]:
     return [text]
 
 
-def build_citations(hits: list[Any]) -> list[Citation]:
-    """把检索命中转成出处卡片，编号从 1 开始。"""
+def balanced_hits(groups: list[list[Any]], limit: int) -> list[Any]:
+    """逐轮从每组取一个未使用的块，空组剩余名额由其他组使用。"""
+    selected: dict[str, Any] = {}
+    queues = [iter(group) for group in groups]
+    while len(selected) < limit:
+        before = len(selected)
+        for queue in queues:
+            for hit in queue:
+                if hit["chunk_id"] not in selected:
+                    selected[hit["chunk_id"]] = hit
+                    break
+            if len(selected) == limit:
+                break
+        if len(selected) == before:
+            break
+    return list(selected.values())
+
+
+def build_citations(
+    hits: list[Any], answer: str, problems: list[CitationProblem], ablation: str | None = None,
+) -> list[Citation]:
+    """只返回实际引用、每处均有支撑的块；编号沿用模型所见的材料序号。"""
+    if ablation in {"no_cite", "no_retrieval"}:
+        return []
+    evidence = {i: hit["text"] for i, hit in enumerate(hits, 1)}
+    verified = verified_indices(answer, evidence, problems)
     return [
         Citation(
             idx=index,
@@ -79,10 +104,11 @@ def build_citations(hits: list[Any]) -> list[Citation]:
             doc_title=hit["doc_title"],
             section_path=hit["section_path"],
             page=hit["page"],
-            snippet=hit["text"][:300],
+            snippet=hit["text"],
             source_url=hit["source_url"],
         )
         for index, hit in enumerate(hits, 1)
+        if index in verified
     ]
 
 
@@ -118,8 +144,9 @@ def plan_ask(
         return route_name, [], (INVALID_ANSWER, Confidence(level="low", reason="问题不在允许范围内")), extras
     if route_name == "chitchat":
         return route_name, [], (CHITCHAT_ANSWER, Confidence(level="medium", reason="问候或闲聊")), extras
-    # procedure 路由：接通办事向导，把步骤/清单回填结构化卡片
-    if route_name == "procedure":
+    subqueries = split_coordinated_query(query)
+    # 并列问题不能附上单个事项的全部步骤与清单。
+    if route_name == "procedure" and len(subqueries) == 1:
         matter = common.find_matter(query)
         if matter:
             extras["matter"] = {"id": matter["id"], "name": matter["name"], "office": matter["office"]}
@@ -131,38 +158,22 @@ def plan_ask(
     if ablation == "no_retrieval":
         # 无检索直答对照组：不查知识库，直接让模型凭通用知识回答
         return route_name, [], None, extras
-    subqueries = split_coordinated_query(query)
     retrieval_started = time.perf_counter()
-    subquery_scores: list[float] = []
-    subquery_hit_ids: list[dict[str, Any]] = []
+    threshold = config.refuse_score()
     if len(subqueries) > 1:
-        hits = []
-        seen_chunk_ids: set[str] = set()
-        subquery_scores = []
+        per_query = max(2, config.top_k())
+        groups = []
         for subquery in subqueries:
-            sub_hits = state["service"].search(
-                subquery,
-                top_k=config.top_k(),
-                mode=RETRIEVAL_MODES.get(ablation or ""),
+            matches = state["service"].search(
+                subquery, top_k=per_query, mode=RETRIEVAL_MODES.get(ablation or ""),
             )
-            subquery_score = max((h["score"] for h in sub_hits), default=0.0)
-            subquery_scores.append(subquery_score)
-            if subquery_score >= config.refuse_score():
-                subquery_hit_ids.append({"query": subquery, "chunk_ids": [hit["chunk_id"] for hit in sub_hits]})
-                for hit in sub_hits:
-                    if hit["chunk_id"] not in seen_chunk_ids:
-                        seen_chunk_ids.add(hit["chunk_id"])
-                        hits.append(hit)
-            else:
-                subquery_hit_ids.append({"query": subquery, "chunk_ids": []})
-        # 保持回答上下文有限；按首次命中的子问题顺序保留去重结果。
-        hits = hits[: max(config.top_k(), len(subqueries))]
-        retained_ids = {hit["chunk_id"] for hit in hits}
+            groups.append([h for h in matches if h["score"] >= threshold])
+        hits = balanced_hits(groups, max(per_query, 2 * len(subqueries)))
+        retained = {h["chunk_id"] for h in hits}
         extras["subquery_sources"] = [
-            {"query": item["query"], "chunk_ids": [chunk_id for chunk_id in item["chunk_ids"] if chunk_id in retained_ids]}
-            for item in subquery_hit_ids
+            {"query": question, "chunk_ids": [h["chunk_id"] for h in group if h["chunk_id"] in retained]}
+            for question, group in zip(subqueries, groups)
         ]
-        top_score = min(subquery_scores, default=0.0)
         extras["subqueries"] = subqueries
     else:
         hits = state["service"].search(
@@ -170,7 +181,7 @@ def plan_ask(
             top_k=config.top_k(),
             mode=RETRIEVAL_MODES.get(ablation or ""),
         )
-        top_score = max((h["score"] for h in hits), default=0.0)
+    top_score = max((h["score"] for h in hits), default=0.0)
     retrieval_ms = int((time.perf_counter() - retrieval_started) * 1000)
     extras["retrieval_ms"] = retrieval_ms
     common.log_event(
@@ -183,9 +194,7 @@ def plan_ask(
         latency_ms=retrieval_ms,
     )
     missing_subqueries = [
-        subquery
-        for subquery, score in zip(subqueries, subquery_scores if len(subqueries) > 1 else [])
-        if score < config.refuse_score()
+        item["query"] for item in extras.get("subquery_sources", []) if not item["chunk_ids"]
     ]
     if len(subqueries) > 1 and hits and missing_subqueries:
         extras["missing_subqueries"] = missing_subqueries
@@ -229,7 +238,7 @@ def grade(
     streamed: Any,
     hits: list[Any],
     ablation: str | None = None,
-) -> tuple[Confidence, list[dict[str, str]]]:
+) -> tuple[Confidence, list[CitationProblem]]:
     """按引用校验结果给出置信度；无引用消融不执行引用校验。"""
     answer = streamed.result["answer"]
     if ablation == "no_cite":
@@ -259,6 +268,26 @@ def grade(
     return Confidence(level=level, reason=common.confidence_reason(level)), problems
 
 
+def finalize_answer(
+    streamed: Any, hits: list[Any], ablation: str | None = None,
+) -> tuple[str, Confidence, list[CitationProblem], list[Citation]]:
+    """校验原文后再移除孤立编号，不能提前清洗而丢失校验问题。"""
+    answer = streamed.result["answer"]
+    confidence, problems = grade(streamed, hits, ablation)
+    citations = build_citations(hits, answer, problems, ablation)
+    allowed = {c.idx for c in citations}
+    answer = re.sub(r"\[(\d+)\]", lambda m: m[0] if int(m[1]) in allowed else "", answer).strip()
+    if getattr(streamed, "truncated", False):
+        confidence = Confidence(level="low", reason="回答中断，请重试")
+    elif ablation not in {"no_cite", "no_retrieval"}:
+        if not citations:
+            confidence = Confidence(level="low", reason="没有可核实的引用")
+        elif is_refusal(answer):
+            level = "low" if problems and confidence.level == "low" else "medium"
+            confidence = Confidence(level=level, reason="仅部分事项查到依据")
+    return answer, confidence, problems, citations
+
+
 def generation_source_of(streamed: Any, ablation: str | None) -> Literal["llm", "extractive", "direct"]:
     """判定本次回答的来源，供评测区分模型回答与抽取式兜底。"""
     if ablation == "no_retrieval" and streamed.from_llm:
@@ -273,7 +302,7 @@ def sse(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def problems_out(problems: list[dict[str, str]]) -> list[CitationProblemOut]:
+def problems_out(problems: list[CitationProblem]) -> list[CitationProblemOut]:
     """把校验问题转成响应模型。"""
-    return [CitationProblemOut(**item) for item in problems]
+    return [CitationProblemOut(sentence=item["sentence"], reason=item["reason"]) for item in problems]
 

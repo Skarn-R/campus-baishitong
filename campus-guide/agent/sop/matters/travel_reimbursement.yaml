@@ -1,5 +1,6 @@
 id: travel_reimbursement
 name: 差旅费报销
+description: 核对出差日期、报销票据和提交材料。
 aliases: [差旅报销, 差旅费报销, 报销, 报账, 差旅, 出差]
 source_title: 旧版 app/data/matters.json（示例配置）
 draft_notice: "⚠️ 以下流程来自项目示例配置草稿，不是学校正式规定。地点、电话和具体标准未核实，请以学校最新财务制度为准。"

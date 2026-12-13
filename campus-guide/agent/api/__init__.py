@@ -8,6 +8,7 @@
     - `routers/tools.py`    工具        GET /api/tools/{name}
     - `routers/kb.py`       知识库管理  /api/docs、/api/upload、/api/ingest、入库任务
     - `routers/notices.py`  通知        /api/notices、/api/admin/notices
+    - `routers/campus.py`   校园内容    /api/campus/*、/api/admin/campus/*
     - `routers/auth.py`     管理认证    /api/admin/login、/api/admin/logout
     - `routers/logs.py`     日志管理    /api/admin/logs*
     - `routers/eval.py`     评测汇总    GET /api/eval/summary
@@ -32,7 +33,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 
 from agent.api.common import API_VERSION, get_state, log_event
-from agent.api.routers import ask, auth, eval as eval_router, kb, logs, notices, ops, search, sop, tools
+from agent.api.routers import ask, auth, campus, eval as eval_router, kb, logs, notices, ops, search, sop, tools
 
 # 日志管理接口自身的访问不写日志，避免“删日志的日志”反复重建文件。
 _LOG_SKIP_PREFIXES = ("/api/admin/logs",)
@@ -94,6 +95,7 @@ for _router in (
     tools.router,
     kb.router,
     notices.router,
+    campus.router,
     auth.router,
     logs.router,
     eval_router.router,

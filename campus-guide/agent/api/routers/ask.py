@@ -14,14 +14,14 @@ from fastapi.responses import StreamingResponse
 from agent.api import common
 from agent.api.ask_flow import (
     _state,
-    build_citations,
+    finalize_answer,
     generation_source_of,
-    grade,
     plan_ask,
     problems_out,
     sse,
 )
 from agent.api.models import AskRequest, AskResponse
+from retrieval.cite import CitationProblem
 
 router = APIRouter(tags=["问答"])
 
@@ -51,21 +51,19 @@ def check_ask_rate(ip: str) -> None:
 
 
 def _stream(query: str, ablation: str | None = None) -> Any:
-    """SSE 事件流：meta → citations → delta* → final（出错时为 error）。"""
+    """SSE 事件流：meta → delta* → citations? → final（出错时为 error）。"""
     started = time.time()
     msg_id = f"m_{uuid.uuid4().hex[:12]}"
     try:
         route_name, hits, early, extras = plan_ask(query, ablation)
         yield sse("meta", {"msg_id": msg_id, "route": route_name})
-        citations = build_citations(hits)
-        problems: list[dict[str, str]] = []
+        citations = []
+        problems: list[CitationProblem] = []
         generation_source: Literal["none", "llm", "extractive", "direct"] = "none"
         if early is not None:
             answer, confidence = early
             yield sse("delta", {"text": answer})
-            citations = []
         else:
-            yield sse("citations", [item.model_dump() for item in citations])
             generation_started = time.perf_counter()
             streamed = _state()["generator"].stream(
                 query,
@@ -79,10 +77,9 @@ def _stream(query: str, ablation: str | None = None) -> Any:
             for piece in streamed:
                 yield sse("delta", {"text": piece})
             generation_ms = int((time.perf_counter() - generation_started) * 1000)
-            answer = streamed.result["answer"]
             generation_source = generation_source_of(streamed, ablation)
             verification_started = time.perf_counter()
-            confidence, problems = grade(streamed, hits, ablation)
+            answer, confidence, problems, citations = finalize_answer(streamed, hits, ablation)
             verification_ms = int((time.perf_counter() - verification_started) * 1000)
             common.log_event(logging.INFO, "ask_phase_timing", generation_ms=generation_ms, verification_ms=verification_ms)
         response = AskResponse(
@@ -100,6 +97,8 @@ def _stream(query: str, ablation: str | None = None) -> Any:
             generation_source=generation_source,
             ablation=ablation,
         )
+        if citations:
+            yield sse("citations", [item.model_dump() for item in citations])
         yield sse("final", response.model_dump())
     except Exception as exc:  # noqa: BLE001
         common.log_event(logging.ERROR, "ask_stream_failed", ablation=ablation, error=type(exc).__name__)
@@ -115,7 +114,7 @@ def ask(req: AskRequest, request: Request) -> Any:
     """完成路由、检索、生成、引用校验与卡片组装。
 
     `stream=true` 时返回 `text/event-stream`，事件依次为
-    meta、citations、delta（多次）、final；`stream=false` 返回完整 JSON。
+    meta、delta（多次）、citations（有已验证引用时）、final；`stream=false` 返回完整 JSON。
     """
     ip = request.client.host if request.client else "unknown"
     check_ask_rate(ip)
@@ -133,7 +132,7 @@ def ask(req: AskRequest, request: Request) -> Any:
 
     started = time.time()
     route_name, hits, early, extras = plan_ask(query, req.ablation)
-    problems: list[dict[str, str]] = []
+    problems: list[CitationProblem] = []
     generation_source: Literal["none", "llm", "extractive", "direct"] = "none"
     if early is not None:
         answer, confidence = early
@@ -152,13 +151,11 @@ def ask(req: AskRequest, request: Request) -> Any:
         for _ in streamed:
             pass
         generation_ms = int((time.perf_counter() - generation_started) * 1000)
-        answer = streamed.result["answer"]
         generation_source = generation_source_of(streamed, req.ablation)
         verification_started = time.perf_counter()
-        confidence, problems = grade(streamed, hits, req.ablation)
+        answer, confidence, problems, citations = finalize_answer(streamed, hits, req.ablation)
         verification_ms = int((time.perf_counter() - verification_started) * 1000)
         common.log_event(logging.INFO, "ask_phase_timing", generation_ms=generation_ms, verification_ms=verification_ms)
-        citations = build_citations(hits)
     return AskResponse(
         msg_id=f"m_{uuid.uuid4().hex[:12]}",
         route=route_name,  # type: ignore[arg-type]

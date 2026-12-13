@@ -10,6 +10,7 @@ from typing import Literal, TypedDict
 import httpx
 
 import config
+from agent.llm_guard import guarded_request, remaining
 
 Role = Literal["system", "user", "assistant", "tool"]
 
@@ -42,7 +43,7 @@ class DeepSeekClient(LLMClient):
         api_key: str,
         base_url: str,
         model: str,
-        timeout: float = 60.0,
+        timeout: float | None = None,
     ) -> None:
         """保存 DeepSeek 配置。"""
         if not api_key:
@@ -50,66 +51,58 @@ class DeepSeekClient(LLMClient):
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model = model
-        self.timeout = timeout
+        self.timeout = config.llm_timeout() if timeout is None else min(600.0, max(0.01, timeout))
 
-    def chat_stream(self, messages: list[ChatMessage], temperature: float) -> Iterator[str]:
-        """以 SSE 方式调用 DeepSeek，逐段产出文本。"""
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": temperature,
-            "stream": True,
-        }
-        try:
-            with httpx.Client(timeout=httpx.Timeout(self.timeout, connect=10.0)) as client:
-                with client.stream(
-                    "POST",
-                    f"{self.base_url}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                ) as response:
+    def _request(
+        self, messages: list[ChatMessage], temperature: float, stream: bool,
+    ) -> Iterator[str]:
+        payload = {"model": self.model, "messages": messages, "temperature": temperature, "stream": stream}
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        url = f"{self.base_url}/chat/completions"
+
+        def attempt(deadline: float) -> Iterator[str]:
+            budget = remaining(deadline)
+            timeout = httpx.Timeout(budget, connect=min(10.0, budget))
+            with httpx.Client(timeout=timeout) as client:
+                if not stream:
+                    response = client.post(url, headers=headers, json=payload)
                     response.raise_for_status()
+                    yield response.json()["choices"][0]["message"]["content"]
+                    return
+                with client.stream("POST", url, headers=headers, json=payload) as response:
+                    response.raise_for_status()
+                    finished = False
                     for line in response.iter_lines():
+                        remaining(deadline)
                         if not line.startswith("data:"):
                             continue
                         body = line[5:].strip()
                         if body == "[DONE]":
-                            break
+                            return
                         try:
-                            delta = json.loads(body)["choices"][0]["delta"].get("content")
+                            choice = json.loads(body)["choices"][0]
+                            delta = choice.get("delta", {}).get("content")
                         except (ValueError, KeyError, IndexError):
                             continue
+                        if choice.get("finish_reason"):
+                            finished = True
                         if delta:
                             yield delta
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(f"DeepSeek 流式调用失败：{exc}") from exc
+                    if not finished:
+                        raise RuntimeError("模型响应在结束标记前中断")
+
+        try:
+            yield from guarded_request(attempt, stream=stream, timeout=self.timeout)
+        except Exception as exc:
+            raise RuntimeError(f"DeepSeek 调用失败：{type(exc).__name__}") from exc
+
+    def chat_stream(self, messages: list[ChatMessage], temperature: float) -> Iterator[str]:
+        """以 SSE 方式逐段产出文本。"""
+        yield from self._request(messages, temperature, stream=True)
 
     def chat(self, messages: list[ChatMessage], temperature: float) -> str:
-        """发送对话并返回模型文本。"""
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": temperature,
-            "stream": False,
-        }
-        try:
-            with httpx.Client(timeout=self.timeout) as client:
-                response = client.post(
-                    f"{self.base_url}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                )
-                response.raise_for_status()
-                data = response.json()
-            return data["choices"][0]["message"]["content"]
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(f"DeepSeek 调用失败：{exc}") from exc
+        """普通请求仅在收到完整正文后记录首字耗时。"""
+        return "".join(self._request(messages, temperature, stream=False))
 
 
 def load_llm_from_env() -> LLMClient | None:

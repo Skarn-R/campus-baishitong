@@ -311,7 +311,7 @@ def search(query, top_k=5):
        ["大模型", "DeepSeek、通义千问、智谱", "准备两家，防止限流"],
        ["后端", "FastAPI + uvicorn", "自动生成 /docs，方便联调"],
        ["前端", "Streamlit、Vue3 + Element Plus", "前者快，后者好看"],
-       ["部署", "Docker、docker-compose", "保证评审可复现"],
+       ["部署", "Python 3.11 虚拟环境", "保证评审可复现"],
        ["版本管理", "Git、GitHub/Gitee", "答辩可展示提交记录作为工作量证据"]],
       [3.6, 5.6, 6.2]),
 

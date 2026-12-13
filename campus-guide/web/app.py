@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 """入口层：Streamlit 前端。
 
-四个页面：对话、办事向导、评测看板、管理后台。
-默认空态，调用真实后端；左侧「演示模式」开启后使用本地示例数据。
 """
 from __future__ import annotations
 
@@ -20,28 +18,21 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from demo_data import (  # noqa: E402
-    DEMO_ABLATION,
-    DEMO_DOCS,
-    DEMO_EVAL,
-    DEMO_KPIS,
-    DEMO_MATTERS,
-    DEMO_NOTICES,
-    DEMO_TASKS,
-    SUGGESTIONS,
-    demo_answer,
-    demo_stats,
-)
 
+from guide import render_matter_grid  # noqa: E402
+from campus import render_campus, render_campus_admin  # noqa: E402
 import config  # noqa: E402
 
 API_BASE_URL = config.api_base_url()
-"""后端地址统一由 `config.py` 读取，不在前端重复解析环境变量。"""
-
 SESSION_EXPIRED = "登录已过期，请重新登录。"
-"""管理端令牌失效的统一提示文案。"""
-PAGES = ("对话", "办事向导", "管理后台")
-ADMIN_PAGES = ("概览", "知识库管理", "通知管理", "入库任务", "评测看板", "日志管理")
+CAMPUS_PAGES = {"校园速查": "quick", "校园生活": "life"}
+PAGES = ("对话", "办事向导", *CAMPUS_PAGES, "管理后台")
+ADMIN_PAGES = ("概览", "知识库管理", "通知管理", "校园内容管理", "入库任务", "评测看板", "日志管理")
+SUGGESTIONS = (
+    ("差旅报销", "报销时限", "出差回校后多久内需要提交报销？"),
+    ("校园卡补办", "挂失与补办", "校园卡丢失后怎么补办？"),
+    ("缓考申请", "申请材料", "申请缓考需要准备哪些材料？"),
+)
 NOTICE_CATEGORIES = ["教务", "后勤", "财务", "学工", "其他"]
 
 CSS = """
@@ -70,18 +61,11 @@ section[data-testid="stSidebar"] .stButton>button:hover{background:#1a3a58 !impo
 section[data-testid="stSidebar"] .stButton>button[kind="primary"]{background:#1c3d5c !important;color:#fff !important;border-color:#2c5a80 !important;}
 section[data-testid="stSidebar"] [data-testid="stCaptionContainer"]{color:#8ba3bb;}
 .cg-nav-label{font-size:11.5px;color:#7e95ac;letter-spacing:.4px;margin:18px 0 6px;}
-.cg-user{display:flex;align-items:center;gap:10px;padding-top:12px;border-top:1px solid #23425f;font-size:12px;color:#9db2c7;}
-.cg-user b{display:block;color:#e6eef6;font-size:12.5px;font-weight:600;}
-.cg-user span{display:block;color:#8ba3bb;font-size:11.5px;margin-top:2px;}
-.cg-avatar{width:30px;height:30px;border-radius:9px;background:#dfe8f3;color:#2c5f8f;display:grid;place-items:center;font-weight:700;}
 
 /* main */
 .cg-topbar{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--cg-line);padding:0 0 14px;margin-bottom:20px;}
 .cg-crumb{font-size:13px;color:var(--cg-ink2);}
 .cg-crumb b{color:var(--cg-ink);font-weight:600;}
-.cg-tags{display:flex;gap:8px;flex-wrap:wrap;}
-.cg-tag{font-size:11.5px;padding:3px 9px;border-radius:20px;background:#e9f5ef;color:#2e7d5b;border:1px solid #cfe7dc;}
-.cg-tag.gray{background:#f1f4f8;color:#5a6b7d;border-color:#e2e8f0;}
 .cg-hero{background:linear-gradient(135deg,#1f4e79,#2c6a9e);color:#fff;border-radius:16px;padding:26px 28px;margin:4px 0 22px;}
 .cg-hero h2{margin:0 0 6px;color:#fff;font-size:24px;}
 .cg-hero p{margin:0;color:#d7e6f6;font-size:13.5px;line-height:1.7;}
@@ -93,24 +77,7 @@ section[data-testid="stSidebar"] [data-testid="stCaptionContainer"]{color:#8ba3b
 .cg-badge.low{color:#b5433a;background:#fdeeed;border-color:#f0c9c5;}
 .cg-muted{color:#8fa2b5;font-size:12px;}
 .cg-user-msg{max-width:72%;margin:0 0 18px auto;background:#eef4fb;border:1px solid #dce7f4;border-radius:12px;padding:12px 16px;color:var(--cg-ink);}
-.cg-steps{display:flex;background:#fff;border:1px solid var(--cg-line);border-radius:12px;padding:14px 6px;box-shadow:0 8px 24px rgba(16,32,48,.06);margin:4px 0 18px;}
-.cg-step{flex:1;text-align:center;font-size:12px;color:var(--cg-ink2);position:relative;}
-.cg-step b{display:block;font-size:12.5px;color:var(--cg-ink);margin-top:2px;}
-.cg-step:before{content:"";display:block;width:22px;height:22px;border-radius:50%;background:#eef2f7;color:#8fa2b5;margin:0 auto 6px;line-height:22px;font-weight:700;font-size:11px;}
-.cg-step:nth-child(1):before{content:"1";} .cg-step:nth-child(2):before{content:"2";}
-.cg-step:nth-child(3):before{content:"3";} .cg-step:nth-child(4):before{content:"4";}
-.cg-step.done:before{background:#e9f5ef;color:#2e7d5b;}
-.cg-step.now:before{background:var(--cg-pri);color:#fff;}
-.cg-step.now b{color:var(--cg-pri);}
-.cg-timeline{display:flex;margin-top:6px;}
-.cg-timeline div{flex:1;font-size:12px;color:var(--cg-ink2);border-top:3px solid #e6ecf3;padding-top:8px;position:relative;}
-.cg-timeline div:before{content:"";width:9px;height:9px;border-radius:50%;background:#cfd9e5;position:absolute;top:-6px;left:0;}
-.cg-timeline div b{display:block;color:var(--cg-ink);font-size:12.5px;}
-.cg-timeline div.on{border-color:var(--cg-pri);}
-.cg-timeline div.on:before{background:var(--cg-pri);}
 .cg-notice{padding:8px 10px;border-radius:8px;background:#1a3a58;margin-bottom:6px;}
-.cg-notice b{display:block;color:#e6eef6 !important;font-size:12px;font-weight:600;line-height:1.5;}
-.cg-notice span{display:block;color:#8ba3bb !important;font-size:11px;margin-top:2px;}
 .cg-notice.empty{color:#8ba3bb;font-size:12px;background:transparent;border:1px dashed #2c5a80;}
 
 /* streamlit containers */
@@ -160,6 +127,37 @@ def api_request(method: str, path: str, admin: bool = False, **kwargs: Any) -> t
         return 0, {"detail": f"无法连接后端 {API_BASE_URL}：{exc}"}
 
 
+def campus_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+    """校园页面统一复用后端地址、令牌和异常处理。"""
+    status, data = api_request(method, path, **kwargs)
+    if status == 200 and isinstance(data, dict):
+        return data
+    if status == 401:
+        st.session_state.admin_ok = False
+        st.session_state.admin_token = None
+        raise RuntimeError(SESSION_EXPIRED)
+    detail = data.get("detail", "") if isinstance(data, dict) else data
+    raise RuntimeError(f"校园内容请求失败（{status or '连接失败'}）：{detail}")
+
+
+def render_sources(citations: list[dict[str, Any]]) -> None:
+    """按文件归并已通过校验的块，保留正文中的原始编号。"""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for block in citations:
+        key = block.get("doc_id") or block.get("source_url") or block["doc_title"]
+        groups.setdefault(key, []).append(block)
+    for blocks in groups.values():
+        first = blocks[0]
+        indices = " ".join(f'[{b["idx"]}]' for b in blocks)
+        with st.expander(f'{first["doc_title"]} · {indices}'):
+            for block in blocks:
+                page = f'第 {block["page"]} 页' if block.get("page") else "原文"
+                st.caption(f'[{block["idx"]}] {page}  {block.get("section_path", "")}')
+                st.text(block["snippet"])
+            if first.get("source_url"):
+                st.caption(first["source_url"])
+
+
 def offline_answer(reason: str) -> dict[str, Any]:
     """构造空态或接口未实现时的占位回答。"""
     return {
@@ -167,7 +165,7 @@ def offline_answer(reason: str) -> dict[str, Any]:
         "route": "qa",
         "matter": None,
         "confidence": {"level": "low", "reason": reason},
-        "answer": reason + "。打开左侧“演示模式”可查看完整界面。",
+        "answer": reason,
         "steps": [],
         "checklist": [],
         "citations": [],
@@ -197,7 +195,7 @@ def _message_from_response(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def stream_ask(query: str, collector: dict[str, Any]) -> Iterator[str]:
-    """调用流式 /api/ask；状态、出处和正文都通过同一个占位符输出。"""
+    """调用流式 /api/ask；只流式显示正文，出处以最终响应为准。"""
     timeout = httpx.Timeout(90.0, connect=5.0)
     try:
         with httpx.Client(base_url=API_BASE_URL, timeout=timeout) as client:
@@ -219,11 +217,7 @@ def stream_ask(query: str, collector: dict[str, Any]) -> Iterator[str]:
                     if not line.startswith("data:"):
                         continue
                     payload = json.loads(line[5:].strip())
-                    if event == "citations":
-                        collector["citations"] = payload
-                        titles = "、".join(dict.fromkeys(f"《{c['doc_title']}》" for c in payload))
-                        yield f"已找到 {len(payload)} 处出处：{titles}\n\n"
-                    elif event == "delta":
+                    if event == "delta":
                         yield payload.get("text", "")
                     elif event == "final":
                         collector["final"] = payload
@@ -250,33 +244,26 @@ def run_pending_question(query: str) -> None:
             message = offline_answer(collector.get("error", "后端没有返回回答"))
         else:
             message = _message_from_response(final)
+        if accumulated != message["answer"]:
+            output.text(message["answer"])
         render_answer(message, len(st.session_state.messages), include_answer=False)
     st.session_state.messages.append({"role": "assistant", "content": message})
 
 
 def submit_question(query: str) -> None:
-    """记录用户问题；真实模式流式作答，演示模式显示示例回答。"""
+    """记录用户问题并排队流式作答。"""
     query = query.strip()
     if not query:
         return
     st.session_state.messages.append({"role": "user", "content": query})
-    if st.session_state.get("demo_mode", False):
-        st.session_state.messages.append({"role": "assistant", "content": demo_answer(query)})
-    else:
-        st.session_state.pending_query = query
+    st.session_state.pending_query = query
 
 
 def render_topbar(page: str) -> None:
-    """渲染页面顶部的面包屑与状态标签。"""
-    demo = st.session_state.get("demo_mode", False)
-    chunks = demo_stats()["chunks"] if demo else None
-    chunk_tag = f"知识库 {chunks} 块" if chunks else "知识库 —"
-    mode_tag = "演示模式" if demo else "空态"
-    mode_class = "" if demo else " gray"
+    """渲染页面顶部的面包屑。"""
     st.markdown(
         f"""<div class="cg-topbar">
         <div class="cg-crumb">校园百事通 / <b>{page}</b></div>
-        <div class="cg-tags"><span class="cg-tag">{chunk_tag}</span><span class="cg-tag{mode_class}">{mode_tag}</span></div>
         </div>""",
         unsafe_allow_html=True,
     )
@@ -326,21 +313,7 @@ def render_answer(message: dict[str, Any], msg_idx: int, include_answer: bool = 
     citations = message.get("citations") or []
     if citations:
         st.markdown('<div class="cg-section">出处</div>', unsafe_allow_html=True)
-        cols = st.columns(min(3, len(citations)))
-        for j, citation in enumerate(citations):
-            idx = citation.get("idx", j + 1)
-            page = citation.get("page")
-            location = f"第 {page} 页" if page else "原文"
-            title = citation.get("doc_title", "原文")
-            with cols[j % len(cols)]:
-                with st.popover(f"{idx} · {title[:14]} · {location}"):
-                    section = citation.get("section") or citation.get("section_path") or ""
-                    if section:
-                        st.markdown(f"**{section}**")
-                    st.markdown(f"> {citation.get('snippet', '')}")
-                    source = citation.get("source") or citation.get("source_url") or ""
-                    if source:
-                        st.caption(source)
+        render_sources(citations)
 
     problems = message.get("problems") or []
     if problems:
@@ -361,7 +334,7 @@ def render_answer(message: dict[str, Any], msg_idx: int, include_answer: bool = 
                     st.rerun()
 
     msg_id = message.get("msg_id")
-    if msg_id and message.get("mode") != "demo":
+    if msg_id:
         st.caption("这条回答对你有帮助吗？")
         vote_cols = st.columns([1, 1, 5])
         feedback_key = f"feedback_{msg_id}"
@@ -385,12 +358,6 @@ def render_answer(message: dict[str, Any], msg_idx: int, include_answer: bool = 
 def render_chat() -> None:
     """渲染对话页。"""
     render_topbar("对话")
-    if st.session_state.get("demo_mode") and not st.session_state.messages:
-        st.session_state.messages = [
-            {"role": "user", "content": "我是研一，下周去南宁出差三天，回来怎么报销？"},
-            {"role": "assistant", "content": demo_answer("报销")},
-        ]
-
     if not st.session_state.messages:
         st.markdown(
             """<div class="cg-hero"><h2>我是校园百事通</h2>
@@ -449,37 +416,16 @@ def _submit_sop_step(value: str) -> None:
 def render_guide() -> None:
     """渲染真实办事向导：逐项追问、回退、取消和完成清单。"""
     render_topbar("办事向导")
-    st.markdown(
-        """<div class="cg-hero"><h2>办事向导</h2>
-        <p>选择事项后，我会逐项询问必要信息，再整理材料清单和办理步骤。</p></div>""",
-        unsafe_allow_html=True,
-    )
-    status, data = api_request("GET", "/api/matters")
-    if status != 200 or not isinstance(data, dict):
-        st.error(f"暂时无法读取事项列表：{status} {data}")
-        return
-    matters = data.get("matters", [])
-    if not matters:
-        st.info("当前还没有配置可用事项。")
-        return
-
     state = st.session_state.get("guide_state")
-    if not state:
-        matter_names = {item["name"]: item for item in matters}
-        selected = st.selectbox("选择办理事项", list(matter_names))
-        st.caption(matter_names[selected]["draft_notice"])
-        if st.button("开始向导", type="primary"):
-            result, response = api_request(
-                "POST", "/api/sop/start", json={"matter_id": matter_names[selected]["id"]}
-            )
-            if result == 200 and isinstance(response, dict):
-                st.session_state.guide_state = response
-                st.rerun()
-            else:
-                st.error(f"无法开始向导：{result} {response}")
+    if not state or state.get("status") == "cancelled":
+        render_matter_grid(api_request)
         return
 
     if state.get("status") == "active":
+        if st.button("返回事项宫格", icon=":material/arrow_back:", help="取消当前向导"):
+            api_request("POST", f"/api/sop/{state['session_id']}/cancel")
+            st.session_state.guide_state = None
+            st.rerun()
         st.info(state["draft_notice"])
         st.markdown(f"**{state['matter_name']}**")
         st.write(state.get("ask") or "请继续提供信息。")
@@ -491,9 +437,8 @@ def render_guide() -> None:
         if c2.button("上一步", disabled=not state.get("slots")):
             _submit_sop_step("上一步")
             st.rerun()
-        if c3.button("取消向导"):
-            api_request("POST", f"/api/sop/{state['session_id']}/cancel")
-            st.session_state.guide_state = None
+        if c3.button("重来", icon=":material/restart_alt:", disabled=not state.get("slots")):
+            _submit_sop_step("重来")
             st.rerun()
         error = st.session_state.pop("guide_error", None)
         if error:
@@ -520,24 +465,13 @@ def render_guide() -> None:
     export += ["", "材料清单："]
     export.extend(f"- [ ] {item['item']}：{item['where']}" for item in state.get("checklist", []))
     st.download_button("导出清单", "\n".join(export), file_name=f"{state['matter_id']}-清单.txt", mime="text/plain")
-    if st.button("开始另一个事项"):
+    if st.button("返回事项宫格"):
         st.session_state.guide_state = None
         st.rerun()
 
 
 def render_admin_overview() -> None:
     """管理后台 · 概览：知识库规模、模型状态与后端健康。"""
-    if st.session_state.get("demo_mode"):
-        stats = demo_stats()
-        cols = st.columns(4)
-        cols[0].metric("文档数", stats["docs"])
-        cols[1].metric("知识块", stats["chunks"])
-        cols[2].metric("平均响应", f"{stats['avg_latency_ms']} ms")
-        cols[3].metric("模型", "DeepSeek" if stats["llm"] else "抽取模式")
-        st.markdown('<div class="cg-section">系统状态（演示数据）</div>', unsafe_allow_html=True)
-        st.caption("演示模式不请求真实后端；关闭演示模式后显示健康检查与运行统计。")
-        return
-
     health_status, health = api_request("GET", "/api/health")
     stats_status, stats = api_request("GET", "/api/stats")
     cols = st.columns(4)
@@ -569,19 +503,13 @@ def render_admin_overview() -> None:
 
     st.markdown('<div class="cg-section">环境</div>', unsafe_allow_html=True)
     st.code(
-        f"API_BASE_URL={API_BASE_URL}\nPython={platform.python_version()}\n演示模式=关闭",
+        f"API_BASE_URL={API_BASE_URL}\nPython={platform.python_version()}",
         language="text",
     )
 
 
 def render_admin_kb() -> None:
     """管理后台 · 知识库管理：上传、元数据、重建、文档与切块。"""
-    demo = st.session_state.get("demo_mode", False)
-    if demo:
-        st.caption("演示模式：不会写入真实知识库；以下为示例文档。")
-        st.dataframe(DEMO_DOCS, width="stretch", hide_index=True)
-        return
-
     st.markdown('<div class="cg-section">上传资料</div>', unsafe_allow_html=True)
     st.caption("支持 .pdf / .docx / .txt / .md；部门与生效日期必填，标题留空自动提取。")
     uploaded = st.file_uploader(
@@ -695,12 +623,6 @@ def render_admin_kb() -> None:
 
 def render_admin_tasks() -> None:
     """管理后台 · 入库任务。"""
-    if st.session_state.get("demo_mode"):
-        st.markdown('<div class="cg-section">入库任务（演示数据）</div>', unsafe_allow_html=True)
-        st.dataframe(DEMO_TASKS, width="stretch", hide_index=True)
-        st.caption("演示数据仅用于界面验收；真实任务列表来自 /api/admin/tasks。")
-        return
-
     st.markdown('<div class="cg-section">入库任务</div>', unsafe_allow_html=True)
     if st.button("刷新任务"):
         st.rerun()
@@ -763,12 +685,6 @@ def _notice_form_fields(prefix: str, notice: dict[str, Any] | None, doc_options:
 
 def render_admin_notices() -> None:
     """管理后台 · 通知管理：发布、编辑、上线/下线、置顶、删除。"""
-    if st.session_state.get("demo_mode"):
-        st.markdown('<div class="cg-section">通知（演示数据）</div>', unsafe_allow_html=True)
-        st.dataframe(DEMO_NOTICES, width="stretch", hide_index=True)
-        st.caption("演示数据仅用于界面验收；关闭演示模式后可发布真实通知。")
-        return
-
     doc_status, doc_data = api_request("GET", "/api/docs")
     doc_options: dict[str, str] = {}
     if doc_status == 200 and isinstance(doc_data, dict):
@@ -870,16 +786,6 @@ def render_admin_notices() -> None:
 
 def render_admin_eval() -> None:
     """管理后台 · 评测看板：四个指标、三组对照与消融实验。"""
-    if st.session_state.get("demo_mode"):
-        cols = st.columns(4)
-        for col, kpi in zip(cols, DEMO_KPIS):
-            col.metric(kpi["label"], kpi["value"], kpi["delta"])
-        st.markdown('<div class="cg-section">三组对照（演示数据）</div>', unsafe_allow_html=True)
-        st.dataframe(DEMO_EVAL, width="stretch", hide_index=True)
-        st.markdown('<div class="cg-section">消融实验（演示数据）</div>', unsafe_allow_html=True)
-        st.dataframe(DEMO_ABLATION, width="stretch", hide_index=True)
-        st.caption("演示数据仅用于界面验收；真实指标需运行 eval/run_eval.py。")
-        return
     st.markdown('<div class="cg-section">评测看板</div>', unsafe_allow_html=True)
     status, data = api_request("GET", "/api/eval/summary")
     if status != 200 or not isinstance(data, dict):
@@ -948,9 +854,6 @@ def _format_size(size: int) -> str:
 
 def render_admin_logs() -> None:
     """管理后台 · 日志管理：查看、筛选、搜索与删除按日日志。"""
-    if st.session_state.get("demo_mode"):
-        st.info("演示模式不展示真实日志；关闭演示模式并用管理员账号登录后可查看。")
-        return
     st.markdown('<div class="cg-section">日志管理</div>', unsafe_allow_html=True)
     notice = st.session_state.pop("log_notice", None)
     if notice:
@@ -1041,10 +944,9 @@ def render_admin() -> None:
     """渲染管理后台外壳：登录门禁与模块分发。"""
     admin_page = st.session_state.get("admin_page", "概览")
     render_topbar(f"管理后台 / {admin_page}")
-    demo = st.session_state.get("demo_mode", False)
-    if not demo and not st.session_state.get("admin_ok", False):
+    if not st.session_state.get("admin_ok", False):
         st.markdown('<div class="cg-section">管理员登录</div>', unsafe_allow_html=True)
-        st.caption("学生端无需登录；管理端负责上传、入库与评测。")
+        st.caption("学生端无需登录；管理端负责知识库、校园内容、通知和评测。")
         password = st.text_input("管理端口令", type="password")
         if st.button("进入管理后台"):
             status, data = api_request("POST", "/api/admin/login", json={"password": password})
@@ -1066,6 +968,8 @@ def render_admin() -> None:
         render_admin_kb()
     elif admin_page == "通知管理":
         render_admin_notices()
+    elif admin_page == "校园内容管理":
+        render_campus_admin(campus_request)
     elif admin_page == "入库任务":
         render_admin_tasks()
     elif admin_page == "评测看板":
@@ -1074,42 +978,10 @@ def render_admin() -> None:
         render_admin_logs()
 
 
-def _on_demo_change() -> None:
-    """切换演示模式时清空会话，避免演示数据混入空态。"""
-    st.session_state.messages = []
-    if not st.session_state.demo_mode:
-        st.session_state.admin_ok = False
-        st.session_state.admin_token = None
-
-
 def _render_brand(subtitle: str) -> None:
     """渲染侧栏品牌区。"""
     st.sidebar.markdown(
         f'<div class="cg-brand">校园百事通<span>{subtitle}</span></div>',
-        unsafe_allow_html=True,
-    )
-
-
-def _render_demo_toggle() -> None:
-    """渲染演示模式开关与说明。"""
-    st.sidebar.toggle(
-        "演示模式",
-        key="demo_mode",
-        on_change=_on_demo_change,
-        help="演示模式使用本地示例数据，仅用于界面验收；关闭后页面调用真实后端接口。",
-    )
-    if st.session_state.demo_mode:
-        st.sidebar.caption("演示数据，不代表真实后端")
-    else:
-        st.sidebar.caption("空态：调用真实接口，未实现时显示 501")
-
-
-def _render_user_card() -> None:
-    """渲染侧栏底部用户信息。"""
-    st.sidebar.markdown('<div style="height:18vh"></div>', unsafe_allow_html=True)
-    st.sidebar.markdown(
-        """<div class="cg-user"><div class="cg-avatar">周</div>
-        <div><b>周同学 · 研一</b><span>计算机技术 · 2026 级</span></div></div>""",
         unsafe_allow_html=True,
     )
 
@@ -1167,7 +1039,7 @@ def _show_all_notices_dialog() -> None:
 
 
 def _render_sidebar_notices() -> None:
-    """真实模式下的侧栏通知：最新 3 条，点击看详情，底部进入全部通知。"""
+    """侧栏通知：最新 3 条，点击看详情，底部进入全部通知。"""
     status, data = api_request("GET", "/api/notices", params={"limit": 3})
     if status != 200 or not isinstance(data, dict):
         st.sidebar.markdown('<div class="cg-notice empty">通知服务暂不可用</div>', unsafe_allow_html=True)
@@ -1187,7 +1059,7 @@ def _render_sidebar_notices() -> None:
 
 
 def render_main_sidebar() -> None:
-    """主界面侧栏：对话 / 办事向导 / 管理后台。"""
+    """渲染用户导航与最近通知。"""
     _render_brand("桂电南宁研究院 · 智能向导")
     if st.sidebar.button("＋ 新对话", width="stretch", type="primary"):
         st.session_state.messages = []
@@ -1212,18 +1084,7 @@ def render_main_sidebar() -> None:
             st.rerun()
 
     st.sidebar.markdown('<div class="cg-nav-label">最近通知</div>', unsafe_allow_html=True)
-    if st.session_state.demo_mode:
-        for notice in DEMO_NOTICES:
-            st.sidebar.markdown(
-                f'<div class="cg-notice"><b>{notice["title"]}</b>'
-                f'<span>{notice["date"]} · {notice["dept"]}</span></div>',
-                unsafe_allow_html=True,
-            )
-    else:
-        _render_sidebar_notices()
-
-    _render_demo_toggle()
-    _render_user_card()
+    _render_sidebar_notices()
 
 
 def render_admin_sidebar() -> None:
@@ -1234,8 +1095,7 @@ def render_admin_sidebar() -> None:
         st.session_state.page = "对话"
         st.rerun()
 
-    demo = st.session_state.get("demo_mode", False)
-    if demo or st.session_state.get("admin_ok", False):
+    if st.session_state.get("admin_ok", False):
         st.sidebar.markdown('<div class="cg-nav-label">后台导航</div>', unsafe_allow_html=True)
         for module in ADMIN_PAGES:
             active = st.session_state.admin_page == module
@@ -1248,17 +1108,15 @@ def render_admin_sidebar() -> None:
                 st.session_state.admin_page = module
                 st.rerun()
     else:
-        st.sidebar.caption("请先在主界面完成管理员登录")
+        st.sidebar.caption("请先完成管理员登录")
 
-    if st.session_state.get("admin_ok") and not demo:
+    if st.session_state.get("admin_ok"):
         if st.sidebar.button("退出登录", width="stretch"):
             api_request("POST", "/api/admin/logout", admin=True)
             st.session_state.admin_ok = False
             st.session_state.admin_token = None
             st.rerun()
 
-    _render_demo_toggle()
-    _render_user_card()
 
 
 def render_sidebar() -> None:
@@ -1277,7 +1135,6 @@ def main() -> None:
     st.session_state.setdefault("page", "对话")
     st.session_state.setdefault("admin_page", "概览")
     st.session_state.setdefault("messages", [])
-    st.session_state.setdefault("demo_mode", False)
     st.session_state.setdefault("admin_ok", False)
     st.session_state.setdefault("admin_token", None)
 
@@ -1291,6 +1148,9 @@ def main() -> None:
         render_chat()
     elif page == "办事向导":
         render_guide()
+    elif page in CAMPUS_PAGES:
+        render_topbar(page)
+        render_campus(CAMPUS_PAGES[page], campus_request)
     else:
         render_chat()
 

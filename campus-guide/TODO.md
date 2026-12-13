@@ -10,7 +10,7 @@
 - [X] 办事事项配置用 YAML
 - [X] 骨架暴露 10 个接口
 - [X] 目录按技术层划分
-- [X] Docker Compose 只起后端
+- [X] 使用 Python 3.11 虚拟环境分别启动 FastAPI 和 Streamlit
 
 ## 已确认决策（2026-12-06）
 
@@ -21,7 +21,6 @@
 12. 原始资料：**不提交 Git**，`data/raw` 本地保留；旧版 `app/data/raw` 的 3 份小示例可供评审。
 13. 第二模型：暂不接，保持 DeepSeek + 无 Key 抽取式兜底。
 14. OCR：首版不做，不新增 `/api/ocr`。
-15. Docker：Compose **只起后端**，Streamlit 本地 `streamlit run` 启动。
 
 ## 实现清单
 
@@ -54,27 +53,28 @@
 - [X] `agent/sop/engine.py`：槽位状态机
 - [X] `agent/sop/matters/*.yaml`：差旅报销、校园卡补办、缓考（示例草稿，待正式资料核实）
 - [X] `agent/tools/`：天气（Open-Meteo）；校历、电话、空教室待数据源
-- [X] `agent/api.py`：/api/search、/api/ask、/api/docs、/api/stats
-- [X] `agent/api.py`：/api/admin/login、/api/admin/logout、/api/admin/tasks
-- [X] `agent/api.py`：/api/upload（异步）、/api/ingest、文档切块/禁用
-- [X] `agent/api.py`：/api/tools/weather、/api/feedback；其余工具仍 501
-- [X] `agent/api.py`：/api/eval/summary、`/api/ask` 的 ablation 消融字段
+- [X] `agent/api/`：/api/search、/api/ask、/api/docs、/api/stats
+- [X] `agent/api/`：/api/admin/login、/api/admin/logout、/api/admin/tasks
+- [X] `agent/api/`：/api/upload（异步）、/api/ingest、文档切块/禁用
+- [X] `agent/api/`：/api/tools/weather、/api/feedback；其余工具仍 501
+- [X] `agent/api/`：/api/eval/summary、`/api/ask` 的 ablation 消融字段
 
 ### 入口层
 
 - [X] Streamlit 安装与主题配置（`.streamlit/config.toml`）
-- [X] 主界面：对话 / 办事向导 / 管理后台（3 项导航）
-- [X] 对话页（气泡、回答卡片、材料勾选、出处弹层、追问）
+- [X] 主界面：对话 / 办事向导 / 校园速查 / 校园生活 / 管理后台
+- [X] 对话页：流式正文、回答卡片、出处和追问
+- [X] 校园速查、校园生活：分类宫格、关键词搜索、详情和返回
 - [X] 办事向导（四步进度、材料清单、时间线、导出）
-- [X] 管理后台独立侧栏：概览 / 知识库管理 / 通知管理 / 入库任务 / 评测看板 / 日志管理
-- [X] 管理后台登录门禁（空态）；演示模式跳过
+- [X] 管理后台独立侧栏：概览 / 知识库管理 / 通知管理 / 校园内容管理 / 入库任务 / 评测看板 / 日志管理
+- [X] 仅调用真实接口，管理后台必须登录
+- [X] 校园内容管理：分类和条目的增删改、示例标记、删除确认、版本冲突提示
 - [X] 管理后台“返回主界面”
 - [X] 评测看板并入管理后台
 - [X] 左侧导航下方「最近通知」
-- [X] 演示模式开关与 `web/demo_data.py`
 - [X] 接真实 `/api/ask`、`/api/docs`、`/api/stats`
 - [X] 管理登录、知识库上传/任务/切块/禁用
-- [X] 对话流式输出（SSE：meta / citations / delta / final）
+- [X] 对话流式输出：`meta → delta* → citations? → final`，仅有通过校验的引用时发送一次 `citations`，最终出处以 `final` 为准
 - [X] 流式 UI React removeChild：单一固定占位符逐段纯文本更新
 - [X] 通知模块：侧栏最新 3 条 + 详情弹窗 + 全部通知弹窗，后台“通知管理”
 - [ ] 手机端自适应实测
@@ -91,24 +91,24 @@
 
 - [X] `.env` 配置加载：统一到 `config.py`，`TOP_K`/`RECALL_N`/`RRF_K`/`LLM_TEMPERATURE` 等键已真正生效
 - [X] 请求日志与超时降级：结构化访问日志（不记问题原文）、检索/模型/天气降级 warn 日志
-- [X] 日志落盘：按日 JSON Lines、保留 14 天自动清理、Docker 挂载持久化
+- [X] 日志落盘：按日 JSON Lines、保留 14 天自动清理
 - [X] 管理接口鉴权
-- [ ] Docker 镜像实际构建验证（本机未安装 Docker，本次跳过）
+- [X] `kb/campus.py`：按栏目初始化 SQLite，支持示例标记和版本冲突检测
 - [X] README 补“如何复现评测”
-- [X] 接口层按业务域拆分：`agent/api/` 包（`models` / `common` / `security` / `ask_flow` + `routers/` 十个模块），HTTP 路径与字段完全不变
+- [X] 接口层按业务域拆分：`agent/api/` 包（`models` / `common` / `security` / `ask_flow` + `routers/` 十一个模块）
+- [X] `routers/campus.py`：`GET /api/campus/{section}` 公开读取，`PUT /api/admin/campus/{section}` 需管理员令牌，支持 `quick` 和 `life`
 - [X] 配置收口：`kb/manage.py` 与 `web/app.py` 不再直接读 `os.environ`，统一走 `config.py`
 - [X] 前端保守修复：登录过期文案收成常量、去掉 `st.rerun()` 后不可达的 `st.error`
 - [X] 评测报告：生成器统一为 10 列指标表，口径与限制随脚本生成，`report.md` 已按同一格式重排
-- [X] 接口文档：`docs/api.md` 章节编号已连续（1—26）
-- [X] 新增 `tests/test_api_routers.py`：守卫路由注册、标签分组与 25 路径 / 29 操作总量
+- [X] 接口文档：`docs/api.md` 与路由契约同步
+- [X] `tests/test_api_routers.py`：守卫路由注册、标签分组与 27 路径 / 31 操作总量
 
 ## 已确认决策（2026-12-08 晚）
 
 26. 日志落盘：`logs/app-YYYY-MM-DD.log`，每天一个，文件用 JSON Lines；控制台保持可读文本；uvicorn 访问日志不写入文件。
 27. 保留策略：默认 14 天自动删除；`LOG_DIR`、`LOG_RETENTION_DAYS`、`LOG_LEVEL` 可在 `.env` 覆盖。
-28. 后台第 6 个模块“日志管理”：目录/占用/保留天数、文件列表、最近 N 行（默认 200，可选 100/500/1000）、级别/事件/关键词筛选、单日删除与清空（均需勾选确认）。
+28. 后台“日志管理”：目录/占用/保留天数、文件列表、最近 N 行（默认 200，可选 100/500/1000）、级别/事件/关键词筛选、单日删除与清空（均需勾选确认）。
 29. 日志接口需 `X-Admin-Token`；查看与删除操作本身不写日志，避免自引用。
-30. Docker Compose 增加 `./logs:/app/logs` 挂载，容器重建后日志保留。
 
 ## 已确认决策（2026-12-08）
 
@@ -117,14 +117,13 @@
 22. 对照与消融：两组三组对照（有检索/无检索/有材料无引用、混合/仅BM25/仅向量）加三项消融（关 RRF、关重排、关引用校验）；通过 `/api/ask` 的可选 `ablation` 字段切换。
 23. 评测产物：逐题明细 CSV、汇总 JSON、运行元信息、自动生成的 `eval/report.md`；管理后台评测看板接 `/api/eval/summary`。
 24. 配置：新建 `config.py` 集中加载 `.env` 并接通所有键；日志只输出控制台，结构化且不记录问题原文、不记录 IP。
-25. Docker：本机未安装 Docker，本次跳过镜像构建验证，保留未完成标记。
 
-## 已确认决策（2026-12-07）
+## 当前前端约定
 
-16. 流式输出：出处先出，正文流式，结束后补置信度；`stream=false` 保留给评测。
-17. 缓存：暂不加。分析结论：耗时主要在大模型首字延迟（约 3—5 秒），精确缓存可行，但需在上传/禁用/重建时清空；办事向导做成多轮后 procedure 路由不能缓存。如要加，建议内存精确缓存。
-18. 演示模式：本次不删除，“删除演示模块”需求搁置。
-19. 通知：手动发布 + 自动生成；字段含分类、置顶、有效期、关联文档/链接；侧栏最新 3 条 + 详情弹窗 + 全部通知弹窗；后台新增第 5 个模块“通知管理”；未做未读红点与“问一问”。（现后台实际为 6 个模块，另含“日志管理”。）
+- 缓存：暂不加。精确缓存需在上传、禁用或重建时清空，不缓存多轮办事向导。
+- 流式回答以 `final` 为准；`stream=false` 保留给评测。
+- 仅使用后端数据，不提供本地模拟开关或绕过登录的入口。
+- 通知支持手动发布和自动生成，字段含分类、置顶、有效期、关联文档或链接；侧栏展示最新 3 条，可打开详情或全部通知。
 
 ## 已知风险
 

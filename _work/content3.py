@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """Content for document 3: system skeleton + clickable prototype."""
 
 SHOT = "prototype/shots/"
@@ -80,7 +80,7 @@ BLOCKS = [
        ["后端接口", "FastAPI", "自动生成接口文档，方便三人联调", "Flask"],
        ["检索", "Chroma + rank_bm25", "都是本地文件，不用装数据库服务", "FAISS、pgvector"],
        ["模型", "DeepSeek API ＋ 本地 bge-m3", "便宜、可离线、可写“本地化部署”", "通义、智谱"],
-       ["部署", "Docker Compose", "一条命令起全栈，评委能复现", "直接 python 跑"]],
+       ["部署", "本机虚拟环境", "通过管理脚本启动前后端", "分开启动"]],
       [3.4, 3.6, 6.2, 3.0]),
 
     # ============================================================ 九

@@ -6,9 +6,46 @@
 """
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+
+
+CampusSection = Literal["quick", "life"]
+CampusId = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")]
+
+
+class _CampusModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class CampusItem(_CampusModel):
+    id: CampusId
+    title: str = Field(min_length=1, max_length=100)
+    location: str = Field(max_length=200)
+    content: str = Field(min_length=1, max_length=5000)
+    is_sample: StrictBool
+
+
+class CampusCategory(_CampusModel):
+    id: CampusId
+    name: str = Field(min_length=1, max_length=50)
+    description: str = Field(max_length=300)
+    items: list[CampusItem] = Field(max_length=100)
+
+
+class CampusContent(_CampusModel):
+    revision: str = Field(min_length=1, max_length=128)
+    categories: list[CampusCategory] = Field(max_length=50)
+
+    @model_validator(mode="after")
+    def unique_ids(self) -> Self:
+        if len({c.id for c in self.categories}) != len(self.categories):
+            raise ValueError("栏目内分类 ID 不可重复")
+        ids = [item.id for c in self.categories for item in c.items]
+        if len(set(ids)) != len(ids):
+            raise ValueError("栏目内条目 ID 不可重复")
+        return self
 
 # ---------------------------------------------------------------------------
 # 通用

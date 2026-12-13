@@ -80,7 +80,7 @@ BLOCKS = [
 ├─ eval/                  # 成员 A＋D：评测脚本与报告
 │  ├─ run_eval.py  report.md  figures/
 ├─ docs/                  # 成员 D：申报书、PPT、视频脚本、术语表
-└─ README.md  .env.example  docker-compose.yml"""),
+└─ README.md  .env.example  manage.bat"""),
 
     ("h2", "6.5 三条“不许违反”的工程约定"),
     ("n", [
@@ -137,7 +137,7 @@ BLOCKS = [
 3. 写 requirements.txt：fastapi uvicorn python-docx pymupdf chromadb rank_bm25
    python-dotenv openai pydantic；
 4. 写 README.md，包含“如何安装、如何启动、如何测一个接口”三步；
-5. 写 docker-compose.yml，一个服务即可，端口 8000。"""),
+5. 使用 manage.bat 管理本地服务，后端端口 8000。"""),
     ("h3", "验收标准"),
     ("b", [
         "三个人 `git clone` 后都能在 10 分钟内启动服务；",

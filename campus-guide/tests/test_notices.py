@@ -120,12 +120,19 @@ def test_ask_stream_events_for_refusal() -> None:
 
 
 def test_ask_stream_matches_final_answer() -> None:
-    """有依据的问题：citations 先于 delta，delta 拼接结果等于 final.answer。"""
+    """有依据的问题：只在全部 delta 后发送已验证的引用。"""
     with client.stream("POST", "/api/ask", json={"query": "缓考怎么申请", "stream": True}) as response:
         events = _events(response)
     names = [name for name, _ in events]
-    if "citations" in names:
-        assert names.index("citations") < names.index("delta")
     final = dict(events)["final"]
-    assert "".join(data["text"] for name, data in events if name == "delta") == final["answer"]
+    assert names.count("citations") == int(bool(final["citations"]))
+    if "citations" in names:
+        assert names[-2:] == ["citations", "final"]
+        assert dict(events)["citations"] == final["citations"]
+    import re
+
+    draft = "".join(data["text"] for name, data in events if name == "delta")
+    allowed = {c["idx"] for c in final["citations"]}
+    assert set(map(int, re.findall(r"\[(\d+)\]", final["answer"]))) == allowed
+    assert re.sub(r"\[\d+\]", "", draft).strip() == re.sub(r"\[\d+\]", "", final["answer"]).strip()
     assert final["confidence"]["level"] in ("high", "medium", "low")

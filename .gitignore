@@ -47,6 +47,7 @@ campus-guide/data/parsed/*
 !campus-guide/data/parsed/.gitkeep
 # 运行时业务数据（通知、用户反馈）
 campus-guide/data/notices.json
+campus-guide/data/campus.sqlite3*
 campus-guide/data/feedback.jsonl
 # 上传的原始资料（含用户上传文件，不入库）
 campus-guide/data/raw/*
