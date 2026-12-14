@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -49,6 +50,34 @@ def llm_temperature() -> float:
     return _float("LLM_TEMPERATURE", 0.2)
 
 
+def ask_total_timeout() -> float:
+    return min(600.0, max(1.0, _float("ASK_TOTAL_TIMEOUT", 60)))
+
+
+def planner_timeout() -> float:
+    return min(ask_total_timeout(), max(0.1, _float("PLANNER_TIMEOUT", 20)))
+
+
+def smart_max_tasks() -> int:
+    return min(10, max(1, _int("SMART_MAX_TASKS", 5)))
+
+
+def smart_max_queries() -> int:
+    return min(4, max(1, _int("SMART_MAX_QUERIES_PER_TASK", 2)))
+
+
+def smart_max_evidence() -> int:
+    return min(20, max(smart_max_tasks(), _int("SMART_MAX_EVIDENCE", 10)))
+
+
+def context_turns() -> int:
+    return min(6, max(1, _int("CHAT_CONTEXT_TURNS", 3)))
+
+
+def context_chars() -> int:
+    return min(3000, max(100, _int("CHAT_CONTEXT_MAX_CHARS", 1500)))
+
+
 def llm_max_concurrency() -> int:
     return max(1, _int("LLM_MAX_CONCURRENCY", 4))
 
@@ -61,12 +90,44 @@ def llm_timeout() -> float:
     return min(600.0, max(0.01, _float("LLM_TIMEOUT", 60.0)))
 
 
+def llm_connect_timeout() -> float:
+    return max(0.1, min(60.0, _float("LLM_CONNECT_TIMEOUT", 8.0)))
+
+
+def llm_first_content_timeout() -> float:
+    return max(0.1, min(60.0, _float("LLM_FIRST_CONTENT_TIMEOUT", 25.0)))
+
+
+def llm_stream_idle_timeout() -> float:
+    return max(0.1, min(60.0, _float("LLM_STREAM_IDLE_TIMEOUT", 15.0)))
+
+
+def smart_retrieval_workers() -> int:
+    return max(1, min(16, _int("SMART_RETRIEVAL_WORKERS", 4)))
+
+
 def llm_max_retries() -> int:
     return min(5, _int("LLM_MAX_RETRIES", 2))
 
 
 def llm_retry_backoff() -> float:
     return min(30.0, max(0.01, _float("LLM_RETRY_BACKOFF", 1.0)))
+
+
+def llm_max_connections() -> int:
+    return min(32, max(1, _int("LLM_MAX_CONNECTIONS", 8)))
+
+
+def llm_max_keepalive_connections() -> int:
+    return min(llm_max_connections(), max(0, _int("LLM_MAX_KEEPALIVE_CONNECTIONS", 4)))
+
+
+def llm_keepalive_expiry() -> float:
+    return min(300.0, max(0.0, _float("LLM_KEEPALIVE_EXPIRY", 30.0)))
+
+
+def sse_heartbeat_interval() -> float:
+    return min(30.0, max(0.5, _float("SSE_HEARTBEAT_INTERVAL", 2.0)))
 
 
 # ---- 嵌入模型 ----
@@ -117,6 +178,11 @@ def api_port() -> int:
 
 def api_base_url() -> str:
     return _get("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+
+
+def use_system_proxy(base_url: str) -> bool:
+    """本地回环服务直接连接，防止桌面代理将校内查询转发到外部。"""
+    return urlsplit(base_url).hostname not in {"localhost", "127.0.0.1", "::1"}
 
 
 # ---- 管理端 ----

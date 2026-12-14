@@ -13,6 +13,7 @@ from typing import Any, Literal
 import config
 from agent.api import common
 from agent.api.models import Citation, CitationProblemOut, Confidence
+from agent.evidence import balanced_hits
 from agent.generate import cited_indices
 from retrieval.cite import CitationProblem, is_refusal, verified_indices
 from retrieval.text import split_sentences
@@ -68,24 +69,6 @@ def split_coordinated_query(query: str) -> list[str]:
             suffix = f"{tail}？"
         return [f"{parts['left']}{suffix}", f"{parts['right']}{suffix}"]
     return [text]
-
-
-def balanced_hits(groups: list[list[Any]], limit: int) -> list[Any]:
-    """逐轮从每组取一个未使用的块，空组剩余名额由其他组使用。"""
-    selected: dict[str, Any] = {}
-    queues = [iter(group) for group in groups]
-    while len(selected) < limit:
-        before = len(selected)
-        for queue in queues:
-            for hit in queue:
-                if hit["chunk_id"] not in selected:
-                    selected[hit["chunk_id"]] = hit
-                    break
-            if len(selected) == limit:
-                break
-        if len(selected) == before:
-            break
-    return list(selected.values())
 
 
 def build_citations(

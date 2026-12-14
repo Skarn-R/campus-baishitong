@@ -4,6 +4,26 @@ from collections.abc import Callable
 import streamlit as st
 
 
+def start_guide(api_request: Callable, matter_id: str) -> None:
+    previous = st.session_state.get("guide_state") or {}
+    if previous.get("status") == "active" and previous["matter_id"] == matter_id:
+        st.session_state.page = "办事向导"
+        st.rerun()
+    result, state = api_request("POST", "/api/sop/start", json={"matter_id": matter_id})
+    if result != 200 or not isinstance(state, dict):
+        st.error("暂时无法启动该事项，请稍后再试。")
+        return
+    if previous.get("status") == "active":
+        status, _ = api_request("POST", f"/api/sop/{previous['session_id']}/cancel")
+        if status not in (200, 404):
+            api_request("POST", f"/api/sop/{state['session_id']}/cancel")
+            st.error("原向导暂时无法结束，请稍后再试。")
+            return
+    st.session_state.guide_state = state
+    st.session_state.page = "办事向导"
+    st.rerun()
+
+
 def render_matter_grid(api_request: Callable) -> None:
     st.markdown(
         '<div class="cg-page-kicker">SOP · STEP BY STEP</div>'
@@ -36,8 +56,4 @@ def render_matter_grid(api_request: Callable) -> None:
             st.caption("示例草稿 · 非学校正式规定", help=matter["draft_notice"])
             if st.button("开始办理", key=f'sop_start_{matter["id"]}', width="stretch",
                          type="primary", icon=":material/arrow_forward:"):
-                result, state = api_request("POST", "/api/sop/start", json={"matter_id": matter["id"]})
-                if result == 200 and isinstance(state, dict):
-                    st.session_state.guide_state = state
-                    st.rerun()
-                st.error(f"无法开始向导：{result} {state}")
+                start_guide(api_request, matter["id"])

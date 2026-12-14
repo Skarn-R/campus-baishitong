@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterator
 from typing import NotRequired, TypedDict
 
-from retrieval.text import tokenize
+from retrieval.text import split_sentences, tokenize
 
 
 class CitationProblem(TypedDict):
@@ -140,6 +140,23 @@ def _check(answer: str, citations: dict[int, str]) -> tuple[set[int], list[Citat
 def verify_citations(answer: str, citations: dict[int, str]) -> list[CitationProblem]:
     """短句可不标注，但标注的出处必须逐块通过核实。"""
     return _check(answer, citations)[1]
+
+
+def verify_section(answer: str, evidence: dict[int, str]) -> tuple[list[str], list[CitationProblem]]:
+    """逐句核验当前事项。只发布有明确出处的事实，短句也必须有引用。"""
+    accepted = []
+    problems: list[CitationProblem] = []
+    # 上游可能把出处写在句号之后。先归回前句，避免把编号交给后一条事实。
+    answer = re.sub(r"([。！？!?])([ \t]*(?:\[\d+\][ \t]*)+)", r"\2\1", answer)
+    for sentence in split_sentences(answer):
+        indices, issues = _check(sentence, evidence)
+        if issues:
+            problems.extend(issues)
+        elif indices and not is_refusal(sentence) and set(map(int, _REF.findall(sentence))) <= indices:
+            accepted.append(sentence)
+        elif not is_refusal(sentence):
+            problems.append({"sentence": sentence[:80], "reason": "本事项缺少有效出处"})
+    return accepted, problems
 
 
 def verified_indices(answer: str, citations: dict[int, str], problems: list[CitationProblem]) -> set[int]:

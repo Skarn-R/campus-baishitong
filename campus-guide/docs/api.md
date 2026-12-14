@@ -6,7 +6,7 @@
 `/api/tools/{name}` 与 `/api/feedback` 已实现（weather 接入 Open-Meteo；calendar/contact/classroom 因数据源待确认仍返回 `501`）。
 请求与响应字段在此冻结；实现阶段不得擅自增删字段。
 
-共 27 个唯一路径 / 31 个操作。代码按业务域拆分在 `agent/api/routers/` 下（下表「路由模块」列），字段定义统一在 `agent/api/models.py`；`tests/test_api_routers.py` 会锁定路径与操作总数。
+共 28 个唯一路径、32 个 HTTP 操作。代码按业务域拆分在 `agent/api/routers/` 下，字段定义统一在 `agent/api/models.py`。`tests/test_api_routers.py` 校验路径与操作总数。
 
 | 路由模块 | 业务域 | 本章节 |
 |---|---|---|
@@ -34,7 +34,7 @@
 
 ## 1. `POST /api/search` · 检索层
 
-执行向量召回 + BM25 召回 + RRF 融合 + 重排。
+执行向量召回、BM25 召回、RRF 融合和重排。前端“资料检索”仅发送原问题，独立于对话历史，模型调用数为零。接口返回原始候选，前端过滤零分结果、按文档分组并标出可能相关的弱命中。分数表示查询与正文的词面相关性。
 
 请求字段：
 
@@ -63,7 +63,7 @@
 
 ## 2. `POST /api/ask` · 编排层
 
-路由 → 检索 → 生成 → 引用校验 → 组装卡片。
+按 `profile` 选择处理流程。原有客户端省略该字段时仍使用兼容流程。新版对话页显式选择 `smart`。
 
 请求字段：
 
@@ -71,6 +71,10 @@
 |---|---|---|---|
 | `query` | string | 是 | 用户问题 |
 | `session_id` | string | 否 | 多轮会话标识 |
+| `profile` | string | 否 | 默认 `legacy`。选用 `smart` 时同时传入非空 `ablation` 返回 422 |
+| `progress` | boolean | 否 | 默认 false。智能问答流式请求开启后接收阶段进度 |
+| `stream_mode` | string | 否 | 默认 `section`。智能问答流式请求使用 `sentence` 启用逐句出处、分项状态和显式取消 |
+| `context` | object | 否 | 追问上下文，含 `active_topic`、可选 `active_matter_id` 和 `recent_turns`。近期每轮含 `query`、`topic`，服务端默认截取最近 3 轮和合计 1500 字符。仅用于理解问题，`pending_field` 为预留字段 |
 | `user` | object | 否 | `{role, college}` |
 | `stream` | bool | 否 | 是否流式返回；默认 false |
 | `ablation` | enum \| null | 否 | 评测用消融模式：`vector_only` / `bm25_only` / `no_rrf` / `no_rerank` / `no_cite` / `no_retrieval`；`no_cite` 使用不要求行内引用的提示词并跳过引用校验；默认 null 即完整系统 |
@@ -89,9 +93,31 @@
 | `problems[]` | array | 引用校验问题，`{sentence, reason}`；无问题时为空 |
 | `latency_ms` | int | 服务端耗时 |
 | `generation_source` | enum | `llm`、`extractive`、`direct` 或 `none`；显式标记模型生成、抽取式兜底、无检索直答或未调用生成器 |
+| `profile` | string | 实际处理策略 |
+| `planner_source` | enum | `rule`、`llm` 或 `none`，表示规划来源 |
+| `model_calls` | int | 模型逻辑调用数，智能问答最多 2 次，网络重试另计 |
+| `model_attempts` | int 或 null | 智能问答 JSON 与逐句 SSE 最终响应记录上游 HTTP 尝试数，含重试。排队失败未发请求时为 0 |
+| `timings_ms` | object | 智能问答阶段耗时，可能包含 `planning_ms`、`retrieval_ms`、`verification_ms`、`generation_ms`、`first_verified_ms` 和 `total_ms` |
+| `result_status` | string 或 null | 智能问答返回 `answered`、`partial`、`clarify`、`refused`、`unavailable` 或 `interrupted`。旧版为 null |
+| `sections` | array | 智能问答分项结果，兼容流程为空数组 |
+| `matter`、`steps` | object 或 null、array | 兼容旧版办事信息，智能问答使用分项向导入口 |
 | `ablation` | string \| null | 本次请求的消融模式 |
 
-错误：`400`（query 为空）；正常返回 `200`。未配置 DeepSeek Key 时自动走抽取式回答；
+### 智能问答
+
+请求示例
+
+```json
+{"query":"补办校园卡和缓考分别需要什么材料？","profile":"smart","stream":true,"progress":true,"stream_mode":"sentence"}
+```
+
+每项包含 `task_id`、`topic`、`status`、`answer`、`citation_indices`、`matter_id`、`guide_available` 和 `followups`。分项状态包括 `answered`、`partial`、`refused`、`clarify`、`conflict` 和 `interrupted`。引用编号指向顶层 `citations[].idx`，同一资料可以被多项使用。向导入口只传有效的 `matter_id` 给 `POST /api/sop/start`。
+
+普通请求和流式最终响应共享业务状态。缺少模型配置、连接失败或模型超时返回 `unavailable`，由用户选择重试或手动检索。模型规划格式有误且规则无法可靠拆分时返回 `clarify`。仅部分事项有依据时分别展示。请求为空返回 400，字段格式或长度错误返回 422，问答限流返回 429。
+
+### 兼容问答
+
+未配置 DeepSeek Key 时自动走抽取式回答。
 检索无命中或最高分低于 `REFUSE_SCORE`（默认 0.15）时，回答会说明暂未查到相关规定，`citations` 为空；有弱命中时还会通过 `followups` 提供澄清建议。
 
 对于明确的并列提问，各子问题分别检索，过滤低于 `REFUSE_SCORE` 的块后轮流取材，按 `chunk_id` 去重。合并预算至少为每个子问题预留两个位置；可共享同一块，缺少证据时不拿其他事项的材料补答。
@@ -100,17 +126,29 @@
 
 ### 流式（`stream: true`）
 
-响应 `Content-Type: text/event-stream`，事件按顺序为：
+响应类型为 `text/event-stream`。正常流从 `meta` 开始，以可选的 `citations` 和必有的 `final` 结束。进度、心跳、重试、分项和正文事件可在中间交错。下表中的逐句事件仅在 `profile=smart`、`stream=true`、`stream_mode=sentence` 同时启用时出现。
 
 | 事件 | data | 说明 |
 |---|---|---|
-| `meta` | `{msg_id, route}` | 路由结果 |
-| `delta` | `{text}` | 回答片段，可多次 |
+| `meta` | `{msg_id, route, request_id?, cancel_token?}` | 路由结果。逐句模式额外提供取消凭证 |
+| `progress` | `{stage, message, task_count?, completed?}` | 仅智能问答显式开启。阶段包括 planning、retrieval、generation、verification，可在正文片段之间出现 |
+| `heartbeat` | `{elapsed_ms}` | 智能问答开启 `progress` 后在等待期间定期发送。其他流可收到 SSE 注释保活 |
+| `tasks` | `{tasks: [{task_id, topic}]}` | 逐句模式的事项顺序，在对应正文前发出 |
+| `delta` | `{text, task_id?, seq?, citations?}` | 逐句模式只发送已校验的完整句子。携带所属事项、从 1 开始的单调递增序号和本句所用的出处 |
+| `section_done` | `AnswerSection` | 逐句模式的分项结论。可保留其中的已核验内容及资料不足或澄清说明 |
+| `retry` | `{attempt, delay_ms}` | 逐句模式中，上游将于退避后进行的物理尝试。尝试号在每次逻辑调用内计数 |
 | `citations` | `Citation[]` | 正文结束后仅发送实际引用且校验通过的块；没有合格块或拒答时不发送 |
-| `final` | 与 `stream=false` 的完整响应相同 | 含置信度与引用校验后的结果 |
+| `final` | `AskResponse` | 含置信度与引用校验后的结果。同一响应中的出处编号保持一致 |
 | `error` | `{detail}` | 生成过程出错，之后不再有 `final` |
+| `cancelled` | `{status: "cancelled"}` | 逐句模式主动取消后的终止事件，之后不再发送 `final` |
 
-`stream=false`（默认）与 `final` 共用同一筛选规则：`citations` 只包含正文实际引用且校验通过的块，完整拒答为空。部分拒答只保留有依据部分的出处。`delta` 是临时文本，最终正文清除未获验证的编号，客户端须以 `final.answer` 替换临时文本。`idx` 对应正文 `[n]`，可能不连续，不能按列表下标重新编号。客户端按 `doc_id` 分组，不限制文件数。
+收到 `final` 时以其正文、分项和出处为准。流因取消或异常结束时，可保留此前收到的逐句正文及其出处，并标记为已停止或回答中断。`idx` 对应正文 `[n]`，可能不连续，按 `idx` 合并出处。完整拒答的出处为空。旧版 `legacy` 的流式片段仍按原契约由 `final` 校正。
+
+### `POST /api/ask/{request_id}/cancel`
+
+客户端以 `meta.request_id` 构造路径，并发送 `{"token":"<meta.cancel_token>"}`。取消凭证只用于本次请求，客户端应避免把它写入历史或日志。未收到 `meta` 时可直接关闭 SSE 连接。
+
+返回 `200` 和 `{"status":"cancelling"}` 表示取消已登记。重复取消返回相同状态。若正常结束先于取消，则返回 `{"status":"finished"}`。未知请求、凭证错误或登记过期统一返回 `404`。结束登记最多保留 120 秒和最近 512 条。取消表位于单一后端进程，部署多个工作进程时需要确保取消和原 SSE 请求到达同一进程。
 
 ## 3. `GET /api/tools/{name}` · 工具层
 

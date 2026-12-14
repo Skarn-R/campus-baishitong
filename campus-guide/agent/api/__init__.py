@@ -22,8 +22,8 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
-import threading
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -32,8 +32,9 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 
-from agent.api.common import API_VERSION, get_state, log_event
+from agent.api.common import API_VERSION, close_llm_clients, get_state, log_event
 from agent.api.routers import ask, auth, campus, eval as eval_router, kb, logs, notices, ops, search, sop, tools
+from agent.api.smart_runtime import SmartRuntime
 
 # 日志管理接口自身的访问不写日志，避免“删日志的日志”反复重建文件。
 _LOG_SKIP_PREFIXES = ("/api/admin/logs",)
@@ -42,8 +43,15 @@ _LOG_SKIP_PREFIXES = ("/api/admin/logs",)
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """服务启动后在后台预热索引，避免第一次提问时才加载 Chroma 与 BM25。"""
-    threading.Thread(target=get_state, name="warm-up", daemon=True).start()
-    yield
+    await asyncio.to_thread(get_state)
+    runtime = SmartRuntime()
+    _app.state.smart_runtime = runtime
+    try:
+        yield
+    finally:
+        await runtime.close()
+        del _app.state.smart_runtime
+        close_llm_clients()
 
 
 app = FastAPI(

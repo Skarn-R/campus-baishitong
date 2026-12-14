@@ -1,5 +1,10 @@
 id: travel_reimbursement
 name: 差旅费报销
+search_terms:
+  time: 报销时限
+  materials: 报销须提交
+  location: 报销窗口
+  approval: 出差申请
 description: 核对出差日期、报销票据和提交材料。
 aliases: [差旅报销, 差旅费报销, 报销, 报账, 差旅, 出差]
 source_title: 旧版 app/data/matters.json（示例配置）

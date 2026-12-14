@@ -26,6 +26,7 @@ class MatterSpec(TypedDict):
     name: str
     description: str
     aliases: list[str]
+    search_terms: dict[str, str]
     slots: list[SlotSpec]
     steps: list[str]
     materials: list[MaterialSpec]
@@ -82,8 +83,14 @@ class SOPEngine:
         for slot in data["slots"]:
             if not slot.get("key") or not slot.get("ask"):
                 raise ValueError(f"{path.name} 槽位必须包含 key 和 ask")
+        terms = data.get("search_terms", {})
+        if not isinstance(terms, dict) or any(
+            not isinstance(value, str) or not 1 <= len(value.strip()) <= 100 for value in terms.values()
+        ):
+            raise ValueError(f"{path.name} 的 search_terms 应为字段到短检索词的映射")
         return {
             "id": str(data["id"]),
+            "search_terms": terms,
             "name": str(data["name"]),
             "description": str(data.get("description") or ""),
             "aliases": [str(item) for item in data["aliases"]],
@@ -113,6 +120,17 @@ class SOPEngine:
             return None
         candidates = sorted(self._matters.values(), key=lambda item: len(item["name"]), reverse=True)
         return next((item for item in candidates if any(alias.casefold() in text for alias in [item["name"], *item["aliases"]])), None)
+
+    def matches(self, query: str) -> list[MatterSpec]:
+        """按首次提及顺序列出各事项，同一事项的多个别名只计一次。"""
+        text = query.casefold()
+        found = []
+        for item in self._matters.values():
+            positions = [text.find(name.casefold()) for name in [item["name"], *item["aliases"]] if name]
+            first = min((i for i in positions if i >= 0), default=-1)
+            if first >= 0:
+                found.append((first, item))
+        return [item for _, item in sorted(found, key=lambda pair: pair[0])]
 
     def start(self, matter_id: str) -> SOPTurn:
         matter = self.get(matter_id)

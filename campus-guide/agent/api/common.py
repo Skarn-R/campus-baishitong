@@ -157,6 +157,15 @@ def reload_state() -> None:
         _STATE.update(new_state)
 
 
+def close_llm_clients() -> None:
+    """应用关闭时释放模型 HTTP 连接池。"""
+    with _LOCK:
+        llm = _STATE.get("llm")
+    close = getattr(llm, "close", None)
+    if callable(close):
+        close()
+
+
 def confidence_reason(level: str) -> str:
     """把置信度映射为面向用户的说明文案。"""
     return {

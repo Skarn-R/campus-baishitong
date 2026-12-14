@@ -8,7 +8,6 @@ import html
 import json
 import platform
 import sys
-from collections.abc import Iterator
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -21,6 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from theme import THEME_CSS  # noqa: E402
 from guide import render_matter_grid  # noqa: E402
+from chat import MODES, chat_context, render_mode_selector, render_search_results, render_sections  # noqa: E402
+from chat_stream import ChatStream  # noqa: E402
 from campus import render_campus, render_campus_admin  # noqa: E402
 import config  # noqa: E402
 
@@ -97,7 +98,7 @@ def _perform_request(
     else:
         timeout = 5.0
     try:
-        with httpx.Client(base_url=API_BASE_URL, timeout=timeout) as client:
+        with httpx.Client(base_url=API_BASE_URL, timeout=timeout, trust_env=config.use_system_proxy(API_BASE_URL)) as client:
             response = client.request(method, path, **kwargs)
             try:
                 data: Any = response.json()
@@ -176,24 +177,6 @@ def render_sources(citations: list[dict[str, Any]]) -> None:
     st.markdown('</div>', unsafe_allow_html=True)
 
 
-def offline_answer(reason: str) -> dict[str, Any]:
-    """构造空态或接口未实现时的占位回答。"""
-    return {
-        "msg_id": None,
-        "route": "qa",
-        "matter": None,
-        "confidence": {"level": "low", "reason": reason},
-        "answer": reason,
-        "steps": [],
-        "checklist": [],
-        "citations": [],
-        "followups": [],
-        "problems": [],
-        "latency_ms": 0,
-        "mode": "offline",
-    }
-
-
 def _message_from_response(data: dict[str, Any]) -> dict[str, Any]:
     """把 /api/ask 的响应转换成前端回答卡片使用的结构。"""
     return {
@@ -208,75 +191,94 @@ def _message_from_response(data: dict[str, Any]) -> dict[str, Any]:
         "followups": data.get("followups", []),
         "problems": data.get("problems", []),
         "latency_ms": data.get("latency_ms", 0),
-        "mode": "api",
+        "mode": "ai",
+        "generation_source": data.get("generation_source", "none"),
+        "result_status": data.get("result_status"),
+        "sections": data.get("sections", []),
+        "model_calls": data.get("model_calls", 0),
+        "model_attempts": data.get("model_attempts"),
+        "planner_source": data.get("planner_source"),
     }
 
 
-def stream_ask(query: str, collector: dict[str, Any]) -> Iterator[str]:
-    """调用流式 /api/ask；只流式显示正文，出处以最终响应为准。"""
-    timeout = httpx.Timeout(90.0, connect=5.0)
-    try:
-        with httpx.Client(base_url=API_BASE_URL, timeout=timeout) as client:
-            with client.stream("POST", "/api/ask", json={"query": query, "stream": True}) as response:
-                if response.status_code != 200:
-                    response.read()
-                    try:
-                        detail = response.json().get("detail", response.text)
-                    except ValueError:
-                        detail = response.text
-                    collector["error"] = f"后端返回 {response.status_code}：{detail}"
-                    yield collector["error"]
-                    return
-                event = ""
-                for line in response.iter_lines():
-                    if line.startswith("event:"):
-                        event = line[6:].strip()
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    payload = json.loads(line[5:].strip())
-                    if event == "delta":
-                        yield payload.get("text", "")
-                    elif event == "final":
-                        collector["final"] = payload
-                    elif event == "error":
-                        collector["error"] = payload.get("detail", "生成失败")
-                        yield f"\n\n{collector['error']}"
-    except (httpx.HTTPError, ValueError) as exc:
-        collector["error"] = f"无法连接后端 {API_BASE_URL}：{exc}"
-        yield collector["error"]
+def _save_chat_stream(job: ChatStream, stopped: str | None = None) -> None:
+    data = job.final if job.final is not None else job.partial(
+        stopped or job.error or "问答连接结束，请重试或使用资料检索。"
+    )
+    message = _message_from_response(data)
+    message["query"] = job.query
+    st.session_state.messages.append({"role": "assistant", "content": message})
+    st.session_state.pop("chat_stream", None)
 
 
-def run_pending_question(query: str) -> None:
-    """流式渲染回答，结束后重绘为与历史一致的档案卡片。"""
-    collector: dict[str, Any] = {}
+def _stop_chat_stream(*, keep_answer: bool) -> None:
+    job = st.session_state.pop("chat_stream", None)
+    if job is not None:
+        job.stop()
+        if keep_answer:
+            job.poll()
+            _save_chat_stream(job, "已停止回答。")
+
+
+@st.fragment(run_every=0.25)
+def render_chat_stream() -> None:
+    job: ChatStream | None = st.session_state.get("chat_stream")
+    if job is None:
+        return
+    if job.poll():
+        _save_chat_stream(job)
+        st.rerun()
     with st.chat_message("assistant"):
         render_assistant_identity()
-        # Plain text keeps Markdown/HTML from restructuring unfinished tokens in the DOM.
-        output = st.empty()
-        accumulated = ""
-        for piece in stream_ask(query, collector):
-            accumulated += piece
-            output.text(accumulated)
-        final = collector.get("final")
-        if not final:
-            message = offline_answer(collector.get("error", "后端没有返回回答"))
-        else:
-            message = _message_from_response(final)
-        if accumulated != message["answer"]:
-            output.text(message["answer"])
+        st.caption(f"{job.stage} · 已用时 {job.elapsed_ms() // 1000} 秒")
+        for part in job.sections.values():
+            if part["answer"]:
+                st.text(f"{part['topic']}：{part['answer']}")
+        if job.citations:
+            render_sources([job.citations[i] for i in sorted(job.citations)])
+        controls = st.columns(2)
+        if controls[0].button("停止回答", key="stop_chat_stream"):
+            _stop_chat_stream(keep_answer=True)
+            st.rerun()
+        if controls[1].button("改用资料检索", key="switch_chat_stream"):
+            _stop_chat_stream(keep_answer=True)
+            repeat_question(job.query, "search")
+            st.rerun()
+
+
+def run_pending_question(query: str, mode: str) -> None:
+    if mode == "ai":
+        st.session_state.chat_stream = ChatStream(
+            API_BASE_URL, query, chat_context(st.session_state.messages),
+        )
+        return
+    status, result = api_request("POST", "/api/search", json={"query": query})
+    message = {"mode": mode, "query": query}
+    if status == 200 and isinstance(result, dict):
+        message["chunks"] = result["chunks"]
+    else:
+        message["error"] = "资料检索失败，请稍后重试。"
     st.session_state.messages.append({"role": "assistant", "content": message})
-    # 结束后按完整卡片重绘，保证正文、状态与出处顺序一致。
     st.rerun()
 
 
-def submit_question(query: str) -> None:
+def submit_question(query: str, mode: str | None = None) -> None:
     """记录用户问题并排队流式作答。"""
     query = query.strip()
     if not query:
         return
-    st.session_state.messages.append({"role": "user", "content": query})
-    st.session_state.pending_query = query
+    if len(query) > 500:
+        st.warning("每次最多输入 500 个字符，请分批提问。")
+        return
+    _stop_chat_stream(keep_answer=True)
+    mode = mode or st.session_state.chat_mode
+    st.session_state.messages.append({"role": "user", "content": query, "mode": mode})
+    st.session_state.pending_query = (query, mode)
+
+
+def repeat_question(query: str, mode: str) -> None:
+    st.session_state.mode_choice = mode
+    submit_question(query, mode)
 
 
 def render_topbar(page: str) -> None:
@@ -334,11 +336,24 @@ def render_answer_meta(message: dict[str, Any]) -> None:
 def render_answer(message: dict[str, Any], msg_idx: int, include_answer: bool = True) -> None:
     """渲染一张档案式回答卡片：品牌头、正文、状态，右栏为出处。"""
     render_assistant_identity()
+    source = message.get("generation_source")
+    label = {"llm": "DeepSeek 生成", "extractive": "本地原文抽取", "direct": "模型直答"}.get(source, "系统提示")
+    if message.get("planner_source") == "llm":
+        label = "模型拆题 · " + label
+    attempts = message.get("model_attempts")
+    requests = f" · 上游请求 {attempts} 次" if attempts is not None else ""
+    st.caption(f"{label} · 模型调用 {message.get('model_calls', 0)} 次{requests}")
     citations = message.get("citations") or []
     columns = st.columns([1.62, 1] if citations else [1], gap="large")
     with columns[0]:
-        if include_answer:
-            st.markdown(message.get("answer", ""))
+        if message.get("result_status") in ("unavailable", "interrupted"):
+            st.warning(message["confidence"]["reason"])
+            st.button("重新尝试", key=f"retry_{msg_idx}", on_click=repeat_question,
+                      args=(message["query"], "ai"))
+        if message.get("sections"):
+            render_sections(message["sections"], msg_idx, api_request)
+        elif include_answer:
+            st.text(message.get("answer", ""))
         render_answer_meta(message)
 
         steps = message.get("steps") or []
@@ -373,9 +388,8 @@ def render_answer(message: dict[str, Any], msg_idx: int, include_answer: bool = 
         if followups:
             st.markdown('<div class="cg-section">你可以接着问 / FOLLOW UP</div>', unsafe_allow_html=True)
             for j, question in enumerate(followups):
-                if st.button(question, key=f"fu_{msg_idx}_{j}", width="stretch"):
-                    submit_question(question)
-                    st.rerun()
+                st.button(question, key=f"fu_{msg_idx}_{j}", width="stretch",
+                          on_click=repeat_question, args=(question, "ai"))
 
         msg_id = message.get("msg_id")
         if msg_id:
@@ -405,6 +419,7 @@ def render_answer(message: dict[str, Any], msg_idx: int, include_answer: bool = 
 def render_chat() -> None:
     """渲染对话页。"""
     render_topbar("对话")
+    render_mode_selector()
     if not st.session_state.messages:
         hero_left, hero_right = st.columns([1.35, .75], gap="large")
         with hero_left:
@@ -416,7 +431,7 @@ def render_chat() -> None:
             )
         with hero_right:
             st.markdown(CAMPUS_ILLUSTRATION, unsafe_allow_html=True)
-        prompt = st.chat_input("想问什么校园事务？")
+        prompt = st.chat_input("想问什么校园事务？", max_chars=500, key="chat_input")
         if prompt:
             submit_question(prompt)
             st.rerun()
@@ -445,13 +460,25 @@ def render_chat() -> None:
             )
         else:
             with st.chat_message("assistant"):
-                render_answer(message["content"], idx)
+                result = message["content"]
+                if result.get("mode") == "search":
+                    render_search_results(result)
+                    other = "ai"
+                else:
+                    render_answer(result, idx)
+                    other = "search"
+                if result.get("query"):
+                    st.button(f"使用{MODES[other]}查看原问题", key=f"compare_{idx}",
+                              on_click=repeat_question, args=(result["query"], other))
 
     pending = st.session_state.pop("pending_query", None)
     if pending:
-        run_pending_question(pending)
+        run_pending_question(*pending)
 
-    prompt = st.chat_input("继续提问……")
+    busy = st.session_state.get("chat_stream") is not None
+    if busy:
+        render_chat_stream()
+    prompt = st.chat_input("继续提问……", max_chars=500, key="chat_input", disabled=busy)
     if prompt:
         submit_question(prompt)
         st.rerun()
@@ -1276,7 +1303,9 @@ def render_main_sidebar() -> None:
     """渲染用户导航与最近通知。"""
     _render_brand("桂林电子科技大学 · 智能向导")
     if st.sidebar.button("＋ 新对话", width="stretch", type="primary"):
+        _stop_chat_stream(keep_answer=False)
         st.session_state.messages = []
+        st.session_state.pop("pending_query", None)
         st.session_state.page = "对话"
         st.rerun()
 
@@ -1369,6 +1398,8 @@ def main() -> None:
     st.session_state.setdefault("admin_token", None)
 
     render_sidebar()
+    if st.session_state.view == "admin" or st.session_state.page != "对话":
+        _stop_chat_stream(keep_answer=True)
     if st.session_state.view == "admin":
         render_admin()
         return

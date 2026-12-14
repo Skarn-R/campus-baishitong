@@ -141,9 +141,36 @@ class AskUser(BaseModel):
     college: str | None = None
 
 
+class RecentTurn(BaseModel):
+    query: str = Field(min_length=1, max_length=500)
+    topic: str = Field(max_length=320)
+
+
+class ConversationContext(BaseModel):
+    active_topic: str = Field(default="", max_length=320)
+    active_matter_id: str | None = Field(default=None, max_length=64)
+    pending_field: str | None = Field(default=None, max_length=60)
+    recent_turns: list[RecentTurn] = Field(default_factory=list, max_length=6)
+
+
+class AnswerSection(BaseModel):
+    task_id: str
+    topic: str
+    status: Literal["answered", "partial", "refused", "clarify", "conflict", "interrupted"]
+    answer: str
+    citation_indices: list[int] = Field(default_factory=list)
+    matter_id: str | None = None
+    guide_available: bool = False
+    followups: list[str] = Field(default_factory=list)
+
+
 class AskRequest(BaseModel):
     """问答请求。"""
 
+    profile: Literal["smart", "legacy"] = "legacy"
+    context: ConversationContext | None = None
+    progress: bool = False
+    stream_mode: Literal["section", "sentence"] = "section"
     query: str = Field(max_length=500)
     session_id: str | None = None
     user: AskUser | None = None
@@ -156,6 +183,20 @@ class AskRequest(BaseModel):
         "no_cite",
         "no_retrieval",
     ] | None = None
+
+    @model_validator(mode="after")
+    def validate_profile(self) -> Self:
+        if self.profile == "smart" and self.ablation:
+            raise ValueError("智能问答与旧版消融评测不能同时使用")
+        return self
+
+
+class AskCancelRequest(BaseModel):
+    token: str = Field(min_length=32, max_length=96)
+
+
+class AskCancelResponse(BaseModel):
+    status: Literal["cancelling", "finished"]
 
 
 class AskResponse(BaseModel):
@@ -173,7 +214,14 @@ class AskResponse(BaseModel):
     problems: list[CitationProblemOut] = Field(default_factory=list)
     latency_ms: int
     generation_source: Literal["none", "llm", "extractive", "direct"] = "none"
+    profile: Literal["legacy", "smart"] = "legacy"
+    result_status: Literal["answered", "partial", "clarify", "refused", "unavailable", "interrupted"] | None = None
+    planner_source: Literal["rule", "llm", "none"] = "none"
+    sections: list[AnswerSection] = Field(default_factory=list)
+    model_calls: int = 0
+    model_attempts: int | None = None
     ablation: str | None = None
+    timings_ms: dict[str, int] = Field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------

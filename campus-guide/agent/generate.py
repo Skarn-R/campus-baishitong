@@ -2,8 +2,10 @@
 """答案生成：材料约束 + 抽取式兜底。"""
 from __future__ import annotations
 
+import json
 import logging
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -350,3 +352,40 @@ class StreamedAnswer:
             )
         self.result = fallback
         yield fallback["answer"]
+
+
+_SMART_PROMPT = (Path(__file__).resolve().parents[1] / "prompts/smart_answer.txt").read_text(encoding="utf-8")
+
+
+class SectionLineParser:
+    """旧分段协议按行提交，支持与逐句协议使用同一个异步模型流。"""
+
+    def __init__(self, task_ids: list[str]) -> None:
+        self._buffer = ""
+        self._task_ids = task_ids
+
+    def feed(self, piece: str, *, final: bool = False) -> list[tuple[str, str]]:
+        lines = (self._buffer + piece).split("\n")
+        self._buffer = "" if final else lines.pop()
+        return [item for line in lines for item in _parse_section(line, self._task_ids)]
+
+
+def smart_messages(
+    generator: AnswerGenerator, query: str, hits: list[SearchHit], tasks: list[dict[str, object]],
+) -> list[ChatMessage]:
+    return [
+        {"role": "system", "content": _SMART_PROMPT},
+        {"role": "user", "content": json.dumps({
+            "question": query, "tasks": tasks, "materials": generator._materials(hits),
+        }, ensure_ascii=False)},
+    ]
+
+
+def _parse_section(line: str, task_ids: list[str]) -> Iterator[tuple[str, str]]:
+    match = re.fullmatch(r"<(t\d+)>\s*(.+)", line.strip())
+    if match:
+        task_id, text = match.groups()
+        # 部分兼容模型会补齐结束标签，不能将它算作一条无出处的事实。
+        yield task_id, text.removesuffix(f"</{task_id}>").strip()
+    elif len(task_ids) == 1 and line.strip() and "<t" not in line:
+        yield task_ids[0], line.strip()

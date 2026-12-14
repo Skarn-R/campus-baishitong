@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
 
+import config
 from agent.api.common import get_state
 from agent.api.models import SearchChunk, SearchRequest, SearchResponse
 
@@ -19,7 +20,7 @@ def search(req: SearchRequest) -> SearchResponse:
     """执行向量与 BM25 双路召回、RRF 融合与重排。"""
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="query 不能为空")
-    top_k = req.top_k or 5
+    top_k = req.top_k or config.top_k()
     filters = req.filters.model_dump() if req.filters else None
     hits = get_state()["service"].search(req.query, top_k=top_k, filters=filters)
     chunks = [

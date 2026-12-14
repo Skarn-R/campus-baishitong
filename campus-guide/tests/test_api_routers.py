@@ -60,7 +60,7 @@ def test_operations_are_grouped_under_distinct_tags() -> None:
 
 
 def test_operation_count_is_stable() -> None:
-    """接口总数守卫：31 个操作、27 个唯一路径。"""
+    """接口总数守卫：32 个操作、28 个唯一路径。"""
     spec = client.get("/openapi.json").json()
-    assert len(spec["paths"]) == 27
-    assert sum(len(operations) for operations in spec["paths"].values()) == 31
+    assert len(spec["paths"]) == 28
+    assert sum(len(operations) for operations in spec["paths"].values()) == 32

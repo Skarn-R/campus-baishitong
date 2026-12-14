@@ -1,5 +1,9 @@
 id: exam_deferment
 name: 缓考申请
+search_terms:
+  time: 缓考申请
+  materials: 申请缓考
+  approval: 缓考申请
 description: 整理课程、考试时间及缓考申请材料。
 aliases: [缓考, 缓考申请, 补考申请, 请假考试]
 source_title: 旧版 app/data/matters.json（示例配置）

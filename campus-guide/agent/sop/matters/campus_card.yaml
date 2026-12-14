@@ -1,5 +1,9 @@
 id: campus_card
 name: 校园卡补办
+search_terms:
+  time: 补办时间
+  materials: 补办校园卡
+  location: 卡务中心
 description: 确认挂失状态，核对补卡证件与办理步骤。
 aliases: [校园卡补办, 校园卡, 饭卡, 丢卡, 补卡]
 source_title: 旧版 app/data/matters.json（示例配置）
