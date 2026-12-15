@@ -25,10 +25,10 @@ copy .env.example .env
 .venv\Scripts\python.exe -m compileall -q .
 ```
 
-构建知识库：
+检查可重建索引的语料范围：
 
 ```bat
-.venv\Scripts\python.exe -m kb.build_all --raw-dir data/raw --mode full
+.venv\Scripts\python.exe -m kb.build_all --dry-run
 ```
 
 启动后端和前端：
@@ -78,10 +78,10 @@ web/ ──HTTP──▶ agent/api/ ──▶ agent/ 编排与业务流程
 - `agent/api/models.py` 是 API 请求和响应模型的集中定义处。
 - `agent/api/routers/` 按运维、问答、检索、向导、工具、知识库、通知、校园内容、认证、日志和评测拆分路由。
 - `agent/api/ask_flow.py` 编排路由、检索、生成后的证据校验和置信度。
-- `agent/api/common.py` 管理运行时状态、知识库加载和异步入库任务。
+- `agent/api/common.py` 管理运行时状态及知识库服务绑定。
 - `agent/api/security.py` 管理口令校验、token 签发与接口保护。
 - `retrieval/service.py` 是检索服务门面；`retrieval/store.py` 集中管理 Chroma 客户端。
-- `kb/chunk.py` 定义共享的 `ChunkMetadata`。知识层不得反向导入 `agent/` 或 `retrieval/`。
+- `kb/structured_chunks.py` 定义结构化知识块和原文位置。知识层不得反向导入 `agent/` 或 `retrieval/`。
 
 ## 核心执行链路
 
@@ -95,7 +95,9 @@ web/ ──HTTP──▶ agent/api/ ──▶ agent/ 编排与业务流程
 
 ### 知识入库
 
-`data/raw/` 中支持的文档由 `kb/parse.py` 解析，保留可用页码；`kb/clean.py` 清理文本；`kb/chunk.py` 生成带来源信息的稳定知识块。构建流程将知识块写入 JSONL 和文档元数据文件，同时将向量写入 Chroma。运行时 BM25 基于知识块构建。上传后的单文档入库由 `kb/manage.py` 处理版本替代、失效状态、索引更新和通知。
+`agent/knowledge/` 编排草稿入库、持久任务、版本发布和索引切换。`kb/structure.py` 和 `kb/structured_chunks.py` 保存结构与原文定位。`kb/versions.py` 管理版本状态，SQLite 保存原件登记、知识块和任务。本地 Chroma 与 BM25 从 SQLite 的处理版本构建。管理员通过 `/api/admin/kb` 管理入库和索引。维护步骤见 `campus-guide/docs/knowledge.md`。
+
+`kb/metadata/` 从结构块提取标题、部门、发布日期和有效期。网页头别名和已核实的官网来源映射集中在 `headers.py`。首次解析填充空缺，待发布稿重新解析仅更新未确认且仍与上次建议一致的自动值，重新切块复用来源记录。规则变更时检查 `storage.RULE_VERSION`。发布日期占位、上传日及冲突调整值只用于管理，公开文档、检索、问答和通知通过 `PUBLIC_EFFECTIVE_DATE` 统一过滤。修改相关逻辑时运行 `tests/test_knowledge_headers.py`、`tests/test_knowledge_metadata.py`、`tests/test_knowledge_ui.py` 及完整测试。
 
 校园内容在 `kb/campus.py` 中独立使用 SQLite 持久化，不进入 RAG 检索。
 
@@ -113,14 +115,14 @@ web/ ──HTTP──▶ agent/api/ ──▶ agent/ 编排与业务流程
 
 ## 接口、数据与兼容性
 
-- 当前接口契约见 `campus-guide/docs/api.md`。修改请求/响应字段时同步更新模型、接口文档和对应测试。
-- 当前应用装配 28 个唯一路径、32 个 HTTP 操作。新增或移除路由时同步更新路由注册测试和接口文档。
+- 知识库管理统一使用 `/api/admin/kb`。当前接口契约见 `campus-guide/docs/api.md`。修改请求/响应字段时同步更新模型、接口文档和对应测试。
+- 新增或移除路由时同步更新路由注册测试和接口文档。
 - `agent/api/__init__.py` 保留拆分前的部分顶层名称供旧测试或脚本兼容。重构接口层时先检查这些导出和调用者。
 - 新版页面使用 `profile=smart` 和 `stream_mode=sentence`。每个 `delta` 携带已核验句子及出处。收到 `final` 时以最终响应为准，取消或断开时保留已收到的核验内容。
 - `agent/api/smart_runtime.py` 持有异步 HTTP 池和受控检索线程池，模型请求与兼容流程共用并发额度。`agent/api/ask_sessions.py` 在单进程跟踪流式取消。`web/chat_stream.py` 管理后台网络任务，界面状态由 Streamlit 脚本线程更新。
 - 嵌入模型的变更要求全量重建向量索引。修改知识块字段时，应检查建库、BM25、Chroma 元数据、引用、API 和评测链路。
 - 管理员 token 与办事会话目前存于进程内存。单进程演示可用，多进程部署前需替换为共享存储。
-- 上传入库维护 JSON 文件与 Chroma 两类状态，修改这条链路时需关注中断后的数据一致性及失败可观测性。
+- 知识库按单个 Uvicorn 工作进程运行。同一库由 SQLite 所有权锁保护。索引准备成功后再提交发布状态，历史引用通过旧块 ID 追溯。
 - `eval/run_eval.py` 只能经 HTTP 访问后端，评测题与判定规则基于示例材料，不应将基线分数视为正式校园资料上的质量结论。
 
 ## 业务边界和既有约定

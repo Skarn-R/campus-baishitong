@@ -38,12 +38,14 @@ def guess_category(dept: str | None) -> str:
     return "其他"
 
 
-def _load() -> list[dict[str, Any]]:
+def _load(*, strict: bool = False) -> list[dict[str, Any]]:
     if not NOTICES_PATH.exists():
         return []
     try:
         data = json.loads(NOTICES_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        if strict:
+            raise
         return []
     return list(data.get("notices", []))
 
@@ -113,12 +115,13 @@ def create_notice(
     doc_title: str | None = None,
     link: str | None = None,
     source: str = "手动",
+    event_id: str | None = None,
 ) -> dict[str, Any]:
     """新增一条通知并返回。"""
     expires_at = (expires_at or "").strip() or None
     validate_fields(title, content, category, expires_at)
     notice = {
-        "notice_id": f"n_{uuid.uuid4().hex[:10]}",
+        "notice_id": f"n_{event_id or uuid.uuid4().hex[:10]}",
         "title": title.strip(),
         "content": content.strip(),
         "dept": (dept or "").strip() or None,
@@ -134,6 +137,10 @@ def create_notice(
     }
     with _LOCK:
         notices = _load()
+        if event_id:
+            for existing in notices:
+                if existing["notice_id"] == notice["notice_id"]:
+                    return _view(existing)
         notices.append(notice)
         _save(notices)
     return _view(notice)
@@ -199,7 +206,28 @@ def list_notices(
     return views[:limit] if limit else views
 
 
-def add_auto_notice(event: str, doc: dict[str, Any], detail: str = "") -> dict[str, Any] | None:
+def remove_document_links(doc_id: str, *, purge: bool = True) -> None:
+    """撤下关联通知。清理文档时删除自动通知，手动通知解除关联并下线。"""
+    with _LOCK:
+        notices = _load(strict=True)
+        changed = False
+        kept = []
+        for notice in notices:
+            if notice.get("doc_id") == doc_id:
+                changed = True
+                if purge and notice.get("source") == "自动":
+                    continue
+                notice["status"] = STATE_OFFLINE
+                if purge:
+                    notice.update(doc_id=None, doc_title=None, link=None)
+            kept.append(notice)
+        if changed:
+            _save(kept)
+
+
+def add_auto_notice(
+    event: str, doc: dict[str, Any], detail: str = "", *, event_id: str | None = None,
+) -> dict[str, Any] | None:
     """文档变动时自动生成通知；失败时静默返回 None，不影响入库。
 
     Args:
@@ -208,6 +236,7 @@ def add_auto_notice(event: str, doc: dict[str, Any], detail: str = "") -> dict[s
         detail: 追加说明。
     """
     title = str(doc.get("title") or "未命名文档")
+    label = f"【{event}】"
     dept = doc.get("dept")
     if event == "新文档发布":
         body = f"《{title}》已发布"
@@ -222,7 +251,7 @@ def add_auto_notice(event: str, doc: dict[str, Any], detail: str = "") -> dict[s
         body += detail
     try:
         return create_notice(
-            title=f"【{event}】{title}",
+            title=label + title[:60 - len(label)],
             content=body,
             dept=dept,
             category=guess_category(dept),
@@ -230,6 +259,9 @@ def add_auto_notice(event: str, doc: dict[str, Any], detail: str = "") -> dict[s
             doc_title=title,
             link=doc.get("source_url"),
             source="自动",
+            event_id=event_id,
         )
     except Exception:  # noqa: BLE001
+        if event_id:
+            raise
         return None

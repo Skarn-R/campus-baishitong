@@ -39,6 +39,39 @@ _UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000}
 _CN_NUMBER = re.compile(r"[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?")
 _MEASURE = re.compile(r"\s*(?:个工作日|工作日|分钟|小时|个月|学期|年|月|日|天|周|时|点|分|秒|元|角|号|楼|层|次|级|个|份|张|人|条|章|室|%|％)")
 _NUMBER = re.compile(r"\d+(?:\.\d+)?")
+_OBLIGATION = (
+    ("negative", re.compile(r"不需要|无需|不必|免于|免交|免提交")),
+    ("prohibited", re.compile(r"不得|禁止|不允许|不可")),
+    ("required", re.compile(r"必须|务必|应当|应在|应提交|应提供|应办理|须|需要")),
+    ("optional", re.compile(r"可以|允许|可申请|可办理|可提交")),
+)
+_LIMITS = (
+    re.compile(r"不超过|最多|上限|最高|以内|以下|至多|不高于"),
+    re.compile(r"不低于|最少|下限|最低|以上|至少"),
+)
+_CONDITIONS = re.compile(r"仅限|仅适用|仅对|只适用|除非|除外|不适用|符合.{1,20}条件|因[病事灾]")
+
+
+def _obligation(text: str) -> str | None:
+    return next((kind for kind, pattern in _OBLIGATION if pattern.search(text)), None)
+
+
+def _consistent_scope(claim: str, source: str) -> bool:
+    action = _obligation(claim)
+    if action and action != _obligation(source):
+        # 无限定词的原文有时在陈述办理材料，允许普通的“需要”转述。
+        if _obligation(source) or action != "required":
+            return False
+    if _numbers(claim) and any(bool(rule.search(claim)) != bool(rule.search(source)) for rule in _LIMITS):
+        return False
+    if _CONDITIONS.search(source) and not _CONDITIONS.search(claim):
+        return False
+    return True
+
+
+def _supporting_fragments(source: str) -> list[str]:
+    # 不让同一块的其他条款给当前句补齐实体、否定词或金额。
+    return [part.strip() for part in re.split(r"[。！？；\n]", source) if part.strip()]
 
 
 def _chinese_number(match: re.Match[str]) -> str:
@@ -129,10 +162,16 @@ def _check(answer: str, citations: dict[int, str]) -> tuple[set[int], list[Citat
                 generic = {"日内", "天内", "钟内", "以内", "之内", "以上", "以下", "应在", "须在", "内提", "提交", "办理", "内办", "内完", "完成"}
                 topical = any(not t.isdigit() and not _MEASURE.fullmatch(t) and t not in generic for t in common)
                 exact = claim.strip(" 。！？!?")
-                if overlap >= 0.34 and (topical or (tokens and exact in source and not _NUMBER.fullmatch(exact))):
+                fragments = _supporting_fragments(source)
+                matches_scope = any(
+                    numbers.issubset(_numbers(fragment)) and _consistent_scope(claim, fragment)
+                    and len(tokens.intersection(tokenize(fragment))) / max(1, len(tokens)) >= .34
+                    for fragment in fragments
+                )
+                if matches_scope and (topical or (tokens and exact in source and not _NUMBER.fullmatch(exact))):
                     supported.add(index)
                     continue
-                reason = f"支撑不足({overlap:.2f})"
+                reason = f"支撑不足({overlap:.2f})" if matches_scope else "支撑不足(条款条件、义务或数字范围不符)"
             problems.append({"sentence": plain[:80], "reason": reason, "idx": index})
     return supported, problems
 

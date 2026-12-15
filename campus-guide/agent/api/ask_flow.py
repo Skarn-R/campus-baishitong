@@ -89,6 +89,10 @@ def build_citations(
             page=hit["page"],
             snippet=hit["text"],
             source_url=hit["source_url"],
+            page_end=hit.get("page_end"),
+            article_number=hit.get("article_number"),
+            version_label=hit.get("version_label"),
+            effective_date=hit.get("effective_date"),
         )
         for index, hit in enumerate(hits, 1)
         if index in verified

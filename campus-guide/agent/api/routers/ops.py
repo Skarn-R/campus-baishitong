@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 
 import config
-from agent.api.common import API_VERSION, get_state, load_docs, recent_latencies
+from agent.api.common import API_VERSION, get_state, knowledge_service, recent_latencies
 from agent.api.models import (
     FeedbackRequest,
     FeedbackResponse,
@@ -52,7 +52,7 @@ def feedback(req: FeedbackRequest) -> FeedbackResponse:
 def stats() -> StatsResponse:
     """返回知识库与运行状态。"""
     state = get_state()
-    meta = load_docs()
+    meta = knowledge_service().public_manifest()
     llm = state["llm"]
     recent = recent_latencies(50)
     return StatsResponse(

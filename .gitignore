@@ -39,19 +39,22 @@ campus-guide/logs/
 nul
 
 # ---- campus-guide：运行时生成物 ----
-# 向量库与索引（由 kb.build_all / 上传入库生成）
+# 旧库路径保留忽略规则，防止其他本地检出误提交资料
 campus-guide/data/chroma/
 campus-guide/data/chunks.jsonl
 campus-guide/data/docs.json
 campus-guide/data/parsed/*
-!campus-guide/data/parsed/.gitkeep
 # 运行时业务数据（通知、用户反馈）
 campus-guide/data/notices.json
 campus-guide/data/campus.sqlite3*
+campus-guide/data/knowledge.sqlite3*
+campus-guide/data/originals/
+campus-guide/data/staging/
+campus-guide/data/backups/
+campus-guide/data/knowledge_vectors/
 campus-guide/data/feedback.jsonl
 # 上传的原始资料（含用户上传文件，不入库）
 campus-guide/data/raw/*
-!campus-guide/data/raw/.gitkeep
 # 评测输出
 campus-guide/eval/results/
 

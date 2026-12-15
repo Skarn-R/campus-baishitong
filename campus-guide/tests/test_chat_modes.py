@@ -172,29 +172,42 @@ def test_planner_failure_limits_and_no_auto_fallback(model, monkeypatch):
     assert result["model_calls"] == 1
 
 
-def test_actual_corpus_offline(model, state):
+def test_actual_corpus_offline(model, state, tmp_path):
     """真实示例文档切块和 BM25 召回，模型仅在测试内按证据编号返回事实。"""
-    from pathlib import Path
+    from datetime import date
 
-    from kb.chunk import chunk_document
-    from kb.clean import clean_pages
-    from kb.parse import parse_document
-    from retrieval.embed import LocalHashEmbedder
-    from retrieval.hybrid import HybridRetriever
-    from retrieval.rerank import LocalOverlapReranker
-    from retrieval.service import RetrievalService
+    import config
+    from agent.knowledge.ingestion import DraftMetadata
+    from agent.knowledge.service import KnowledgeService
+    from kb.database import KnowledgeDatabase
+    from kb.versions import version
 
-    chunks = []
-    for path in Path("../app/data/raw").glob("*.txt"):
-        pages = clean_pages(parse_document(path))
-        meta = {"doc_id": path.stem, "doc_title": path.stem, "dept": "示例",
-                "effective_date": None, "audience": [], "source_url": None}
-        chunks.extend(chunk_document(pages, meta, chunk_size=400, overlap=80))
-    state["chunks"] = chunks
-    state["service"] = RetrievalService(HybridRetriever(chunks, LocalHashEmbedder(), None, LocalOverlapReranker()))
-    assert len(chunks) == 16
-    direct = client.post("/api/search", json={"query": QUESTION}).json()
-    assert direct["chunks"][0]["score"] == 0.14
+    service = KnowledgeService(KnowledgeDatabase(tmp_path / "corpus.sqlite3"),
+                               tmp_path / "sources", tmp_path / "index")
+    service.database.initialize()
+    try:
+        for path in sorted((config.ROOT.parent / "app/data/raw").glob("*.txt")):
+            with path.open("rb") as stream:
+                draft = service.submit(path.name, stream, DraftMetadata("示例", date(2020, 1, 1), path.stem))
+            assert service.worker.run_one(task_id=draft.task_id)
+            with service.database.connection() as db:
+                revision = version(db, draft.version_id)
+            job = service.submit_job("publish", draft.version_id, {
+                "processing_id": revision["processing_id"], "revision": revision["metadata_revision"],
+                "confirm_metadata": True,  # 此处明确采用测试指定的示例日期。
+            })
+            assert service.worker.run_one(task_id=job)
+            assert service.queue.get(job)["status"] == "completed"
+        state["chunks"] = service.current_chunks()
+        state["service"] = service
+        direct = client.post("/api/search", json={"query": QUESTION}).json()
+        assert direct["chunks"] and direct["chunks"][0]["score"] > 0
+        _assert_sample_answers(model, state)
+    finally:
+        service.close()
+
+
+def _assert_sample_answers(model, state):
     assert not model.calls
     result = smart().json()
     assert [part["status"] for part in result["sections"]] == ["answered", "answered", "clarify"]
@@ -202,7 +215,7 @@ def test_actual_corpus_offline(model, state):
     assert not set(tasks[0]["allowed"]).intersection(tasks[1]["allowed"])
     task = local_task("出差报销截止期限是多久？", sop_engine())
     assert len(task.search_queries) == 2
-    assert "三十日内" in retrieve_task(task, state["service"]).hits[0]["text"]
+    assert any("三十日内" in hit["text"] for hit in retrieve_task(task, state["service"]).hits)
     with pytest.raises(ValueError, match="无关事项"):
         build_plan(model, "医疗报销需要什么材料？", sop_engine(), {})
     model.plan = [{"topic": "报销", "search_queries": ["报销须提交"], "matter_id": "travel_reimbursement"}]

@@ -1,26 +1,21 @@
 # 校园百事通 · 接口契约
 
-已实现：`/api/search`、`/api/ask`、`/api/docs`、`/api/stats`、`/api/upload`、`/api/ingest`、
-管理员登录/登出/任务、文档切块预览与禁用、通知（公开列表 + 管理端增删改）、
-办事向导、天气工具、反馈、评测汇总。`/api/ask` 支持 SSE 流式与评测用消融模式。
-`/api/tools/{name}` 与 `/api/feedback` 已实现（weather 接入 Open-Meteo；calendar/contact/classroom 因数据源待确认仍返回 `501`）。
-请求与响应字段在此冻结；实现阶段不得擅自增删字段。
-
-共 28 个唯一路径、32 个 HTTP 操作。代码按业务域拆分在 `agent/api/routers/` 下，字段定义统一在 `agent/api/models.py`。`tests/test_api_routers.py` 校验路径与操作总数。
+已实现公开文档列表、历史引用、知识库管理、检索、问答、办事向导、天气、通知、反馈和评测等接口。`/api/ask` 支持 SSE 与消融评测。校历、电话及空教室工具因数据源待确认，返回 `501`。路径和操作由 `tests/test_api_routers.py` 检查。
 
 | 路由模块 | 业务域 | 本章节 |
 |---|---|---|
 | `routers/search.py` | 检索 | 1 |
 | `routers/ask.py` | 问答 | 2 |
 | `routers/tools.py` | 工具 | 3 |
-| `routers/ops.py` | 运维 | 4、5、10 |
-| `routers/kb.py` | 知识库管理 | 6、7、8、12、13、14、15 |
-| `routers/auth.py` | 管理认证 | 9、11 |
-| `routers/notices.py` | 通知 | 16—20 |
-| `routers/sop.py` | 办事向导 | 21 |
-| `routers/eval.py` | 评测 | 22 |
-| `routers/logs.py` | 日志管理 | 23—26 |
-| `routers/campus.py` | 校园内容 | 27、28 |
+| `routers/ops.py` | 运维 | 4、5、8 |
+| `routers/kb.py` | 公开文档和引用 | 6、知识库管理接口 |
+| `routers/kb_admin.py` | 知识库发布、任务和索引 | 知识库管理接口 |
+| `routers/auth.py` | 管理认证 | 7、9 |
+| `routers/notices.py` | 通知 | 10—14 |
+| `routers/sop.py` | 办事向导 | 15 |
+| `routers/eval.py` | 评测 | 16 |
+| `routers/logs.py` | 日志管理 | 17—20 |
+| `routers/campus.py` | 校园内容 | 21、22 |
 
 ## 通用约定
 
@@ -174,30 +169,9 @@
 响应：`{docs, chunks, built_at, llm, model, avg_latency_ms}`。
 错误：正常返回 `200`。
 
-## 6. `POST /api/upload` · 知识层（管理）
+## 6. `GET /api/docs` · 知识层
 
-`multipart/form-data`，上传后立即返回任务 ID，后台线程解析、切块并增量建索引。
-
-| 字段 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `file` | file | 是 | `.pdf` / `.docx` / `.txt` / `.md` |
-| `dept` | string | 是 | 发布部门 |
-| `effective_date` | string | 是 | 生效日期，`YYYY-MM-DD` |
-| `title` | string | 否 | 留空自动从正文/文件名提取 |
-| `audience` | string | 否 | 适用人群，逗号分隔 |
-| `source_url` | string | 否 | 原文链接 |
-
-响应：`{ok, task_id}`。错误：`400`（缺字段/格式错误）、`401`、`503`（未配置口令）。
-
-## 7. `POST /api/ingest` · 知识层（管理）
-
-请求：`{mode: "full"|"incremental", dry_run: bool}`。
-响应：`{ok, docs, chunks}`。当前 `incremental` 也按全量重建处理。
-错误：`401`、`503`。
-
-## 8. `GET /api/docs` · 知识层
-
-响应：
+公开返回有效文档，原始文件名和后台异常详情由管理员接口提供。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -208,51 +182,20 @@
 
 错误：正常返回 `200`；知识库为空时 `docs` 为空数组。
 
-## 9. `POST /api/admin/login` · 横切·安全
+## 7. `POST /api/admin/login` · 横切·安全
 
 请求：`{password}`。响应：`{token, expires_in}`。
 错误：`401`（口令错误）、`503`（未配置管理员口令）。登录优先校验 `ADMIN_PASSWORD_HASH`，否则使用 `ADMIN_PASSWORD`；管理接口要求至少配置其中一个。
 
-## 10. `GET /api/health` · 横切·评测运维
+## 8. `GET /api/health` · 横切·评测运维
 
 响应：`{status: "ok", version}`。状态码：`200`。
 
-## 11. `POST /api/admin/logout` · 横切·安全
+## 9. `POST /api/admin/logout` · 横切·安全
 
 请求头：`X-Admin-Token`。响应：`{ok}`。错误：`401`、`503`。
 
-## 12. `GET /api/admin/tasks` · 知识层（管理）
-
-返回最近入库任务，按创建时间倒序。
-
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `tasks[].task_id` | string | 任务 ID |
-| `tasks[].status` | string | 排队中 / 解析中 / 已完成 / 失败 |
-| `tasks[].progress` | int | 0—100 |
-| `tasks[].file` | string | 存储文件名 |
-| `tasks[].title` | string \| null | 文档标题 |
-| `tasks[].message` | string \| null | 结果或错误说明 |
-| `tasks[].created_at` | string | 创建时间 |
-| `tasks[].finished_at` | string \| null | 完成时间 |
-
-错误：`401`、`503`。
-
-## 13. `GET /api/admin/tasks/{task_id}` · 知识层（管理）
-
-返回单个任务，字段同上。错误：`401`、`404`、`503`。
-
-## 14. `GET /api/docs/{doc_id}/chunks` · 知识层（管理）
-
-返回某文档的全部切块：`{doc_id, chunks[]}`，每块含 `chunk_id`、`page`、`section_path`、`text`、`status`。
-错误：`401`、`404`、`503`。
-
-## 15. `POST /api/docs/{doc_id}/disable` · 知识层（管理）
-
-把文档标记为“已失效”，从检索中排除，不物理删除原文。
-响应：`{ok, doc_id}`。错误：`401`、`404`、`503`。
-
-## 16. `GET /api/notices` · 通知（对外）
+## 10. `GET /api/notices` · 通知（对外）
 
 查询参数：`category`（教务/后勤/财务/学工/其他，可选）、`limit`（默认 20，最大 100）。
 只返回“上线”且未过期的通知，置顶在前，其次按发布时间从新到旧。
@@ -260,29 +203,29 @@
 响应：`{notices[]}`，每条含 `notice_id`、`title`、`content`、`dept`、`category`、`pinned`、
 `publish_at`、`expires_at`、`doc_id`、`doc_title`、`link`、`source`（手动/自动）、`state`。
 
-## 17. `GET /api/admin/notices` · 通知（管理）
+## 11. `GET /api/admin/notices` · 通知（管理）
 
 返回全部通知，含“已下线”“已过期”（`state` 区分）。错误：`401`、`503`。
 
-## 18. `POST /api/admin/notices` · 通知（管理）
+## 12. `POST /api/admin/notices` · 通知（管理）
 
 请求：`{title, content, dept?, category?, pinned?, expires_at?, doc_id?, link?}`。
 `title` 必填且 60 字内，`content` 必填，`category` 须为 教务/后勤/财务/学工/其他（默认其他），
 `expires_at` 为 `YYYY-MM-DD`，`doc_id` 必须存在于知识库。响应：`NoticeInfo`。
 错误：`400`、`401`、`503`。
 
-## 19. `PUT /api/admin/notices/{notice_id}` · 通知（管理）
+## 13. `PUT /api/admin/notices/{notice_id}` · 通知（管理）
 
 只传需要修改的字段，另可传 `status: "上线" | "已下线"` 上下线。`expires_at` 传空字符串表示清除截止日期。
 错误：`400`、`401`、`404`、`503`。
 
-## 20. `DELETE /api/admin/notices/{notice_id}` · 通知（管理）
+## 14. `DELETE /api/admin/notices/{notice_id}` · 通知（管理）
 
 响应：`{ok, notice_id}`。错误：`401`、`404`、`503`。
 
 ### 自动通知
 
-文档变动时由 `kb/manage.py` 自动生成通知（`source` 为“自动”，分类按发布部门推测，推测不到为“其他”）：
+文档变动后由知识库后台按事件 ID 投递通知。自动通知按发布部门推测分类，无法推断时使用“其他”。
 
 | 事件 | 通知标题 | 说明 |
 |---|---|---|
@@ -292,11 +235,11 @@
 
 通知数据存于 `data/notices.json`（不提交 Git）。
 
-## 21. `GET /api/matters`、`POST /api/sop/start`、`POST /api/sop/{session_id}/step`、`POST /api/sop/{session_id}/cancel` · 办事向导
+## 15. `GET /api/matters`、`POST /api/sop/start`、`POST /api/sop/{session_id}/step`、`POST /api/sop/{session_id}/cancel` · 办事向导
 
 事项列表 `matters[]` 返回 YAML 配置的 `id`、`name`、`description`（卡片简介）、`aliases`、`draft_notice` 与 `source_title`。`/api/sop/start` 请求 `{matter_id, session_id?}`，返回 `SOPResponse`（新建/复用 session_id、当前问题、缺失槽位、草稿提示）。step 请求 `{session_id, value}`；输入“上一步”回退，输入“重来”重置，输入“取消/退出”或“换话题”终止。完成后返回 steps、checklist、office、deadline。会话暂存内存，服务重启后清空。事项文件基于旧版项目示例资料，明确标注草稿，不构成正式校规。
 
-## 22. `GET /api/eval/summary` · 横切·评测运维
+## 16. `GET /api/eval/summary` · 横切·评测运维
 
 读取 `eval/results/<YYYYMMDD_HHMMSS>/summary.json`（由 `eval/run_eval.py` 按批次生成）。
 可选查询参数 `run` 指定批次；省略时返回最新一批。没有时间目录时回退到旧的扁平
@@ -309,29 +252,29 @@
 `answer_correct_rate`、`refuse_correct_rate`、`citation_pass_rate`、`avg_latency_ms`、
 `p50_latency_ms`、`p95_latency_ms`、`request_errors`、`degraded_answers`。`citation_pass_rate` 在 `no_cite` 无引用要求组为 `null`；错误请求不计入质量率和延迟，降级数只统计成功响应。没有对应题型的比率不作为结论（看板显示 `—`）。
 
-## 23. `GET /api/admin/logs` · 日志（管理）
+## 17. `GET /api/admin/logs` · 日志（管理）
 
 返回日志目录概况与按日文件列表。需 `X-Admin-Token`。
 字段：`directory`、`retention_days`、`total_size_bytes`、`file_count`、
 `files[]`（`name`、`date`、`size_bytes`、`lines`，按日期倒序）。错误：`401`、`503`。
 
-## 24. `GET /api/admin/logs/{name}` · 日志（管理）
+## 18. `GET /api/admin/logs/{name}` · 日志（管理）
 
 读取指定日志文件最近 N 行并筛选。查询参数：`limit`（默认 200，最大 2000）、
 `level`（逗号分隔，如 `WARNING,ERROR`）、`event`（事件名包含匹配）、
 `keyword`（整行包含匹配）。响应：`{name, scanned, returned, entries[]}`，
 每条含 `ts`、`level`、`event`、`fields`。错误：`400`（文件名不合法）、`401`、`404`、`503`。
 
-## 25. `DELETE /api/admin/logs/{name}` · 日志（管理）
+## 19. `DELETE /api/admin/logs/{name}` · 日志（管理）
 
 删除单个日志文件；正在写入的当天文件会先关闭再删。
 响应：`{ok, name, deleted}`。错误：`400`、`401`、`404`、`409`（文件被占用）、`503`。
 
-## 26. `DELETE /api/admin/logs` · 日志（管理）
+## 20. `DELETE /api/admin/logs` · 日志（管理）
 
 清空全部日志文件。响应：`{ok, deleted}`。错误：`401`、`503`。
 
-## 27. `GET /api/campus/{section}` · 校园内容（公开）
+## 21. `GET /api/campus/{section}` · 校园内容（公开）
 
 `section` 仅支持 `quick`（校园速查）和 `life`（校园生活）。返回当前栏目版本及按展示顺序排列的分类和条目，例如：
 
@@ -350,7 +293,7 @@
 
 首次读取某栏目时从 `kb/campus_samples.json` 初始化，所有初始条目均为示例（`is_sample=true`），非正式校方信息。内容独立保存到 SQLite（默认 `data/campus.sqlite3`，可用 `CAMPUS_DB_PATH` 指定），不接入问答或工具。
 
-## 28. `PUT /api/admin/campus/{section}` · 校园内容（管理）
+## 22. `PUT /api/admin/campus/{section}` · 校园内容（管理）
 
 需 `X-Admin-Token`。请求体为上节完整结构，必须带回读取该栏目时的 `revision`。按数组顺序替换整个栏目，未提交的分类或条目会删除；空数组表示清空，不会自动恢复示例。成功返回 `200` 和保存后的完整结构（含新 `revision`）。两个栏目独立更新。
 
@@ -358,12 +301,55 @@
 
 错误：`401` 令牌缺失或无效；`503` 未配置管理口令；`422` 栏目名或数据校验失败；`409` 版本冲突，未写入，需重新 GET 并核对变更后再提交。
 
+## 知识库管理接口
+
+以下路径使用前缀 `/api/admin/kb`，均校验 `X-Admin-Token`。`doc_id` 指文档版本 ID，`document_id` 指逻辑文档 ID。写入任务的请求返回 `202` 及 `{task_id}`。
+
+上传仅需 `file`（PDF、DOCX、TXT、Markdown）。可选字段为 `dept`、`effective_date`、`expiration_date`、`title`、`audience`（逗号分隔）、`source_url`。日期使用 YYYY-MM-DD，失效日当天即不可用。手动指定的属性优先保留，省略字段由解析任务逐份识别。旧客户端可以继续传入部门和生效日。
+
+| 方法 | 路径 | 请求和用途 |
+|---|---|---|
+| GET | `/overview` | 文档状态、存储、有效知识块及任务统计 |
+| GET | `/documents` | 可用 `query`、`status`、`limit`、`offset` 筛选，返回 `{documents,total}` |
+| POST | `/documents` | 接收 multipart/form-data，返回 `{version_id,task_id,duplicate}` |
+| GET | `/documents/{doc_id}` | 基本信息、处理版本、制度版本、操作记录、识别结果和校验信息。查询参数 `processing` 可选择本文件的处理版本 |
+| PATCH | `/documents/{doc_id}` | 必填当前 `revision`，按需提交 `title`、`department`、`effective_date`、`expiration_date`、`audience`、`version_label`、`source_url`。可用 `confirm_processing` 指定已核对的处理版本 ID |
+| GET | `/documents/{doc_id}/file` | 附件下载 |
+| GET | `/documents/{doc_id}/blocks` | 分页查看解析结构，可指定 `processing` |
+| GET | `/documents/{doc_id}/chunks` | 分页查看知识块，可指定 `processing` |
+| POST | `/documents/{doc_id}/publish` | 提交 `{processing_id,revision}`，可选 `replaces`。确认当前值及所选处理版本的冲突时提交布尔值 `confirm_metadata=true` |
+| POST | `/documents/{doc_id}/reparse` | 创建新的处理版本 |
+| POST | `/documents/{doc_id}/rechunk` | 根据 `{processing_id}` 对已有结构重新切块，生成新处理版本 |
+| POST | `/documents/{doc_id}/disable` | 停止使用，保留历史处理版本 |
+| DELETE | `/documents/{doc_id}` | 移入回收站 |
+| POST | `/trash/{doc_id}/restore` | 恢复到可继续管理的状态 |
+| DELETE | `/trash/{doc_id}/purge` | 确认彻底清理，查询参数 `confirm` 必须与 ID 一致 |
+| GET | `/tasks` | 分页查询任务，包括执行状态、阶段、数量和结果 |
+| GET | `/tasks/{task_id}` | 查询单个任务 |
+| POST | `/tasks/{task_id}/retry` | 重试失败或取消的任务 |
+| POST | `/tasks/{task_id}/cancel` | 请求取消可安全中断的任务 |
+| GET | `/indexes/status` | 当前索引、配置及代际记录 |
+| POST | `/indexes/rebuild` | 查询参数 `mode=full` 或 `incremental` |
+| POST | `/indexes/check` | 根据 SQLite 语料检查向量记录是否齐全 |
+
+详情的 `metadata_extraction` 包含 `title`、`department`、`publish_date`、`effective_date`、`expiration_date` 以及 `warnings` 和 `requires_confirmation`。每项提供 `value`、`source`、`confidence`、`reason` 和 `candidates`。候选的 `block_index` 从 0 开始，PDF 的 `page` 从 1 开始。尚未解析或旧处理版本无记录时返回 `null`。
+
+`metadata_extraction.title` 是标题建议，文档的 `title` 是当前采用值。来源 `extracted` 表示文头明示，`derived` 表示根据开头正文推断，`filename` 表示采用文件名。旧识别记录缺少标题时返回空建议。
+
+`publish_date` 是原文发布日期，旧规则缺少此字段时返回空建议。文档版本的 `published_at` 仍记录后台发布操作时间。若 `effective_date.source` 为 `publication`，该日期仅供管理端暂用，不向公开接口提供为正式生效日。调用 `POST /documents/{doc_id}/reparse` 可按新规则处理旧稿，任务完成后应重新读取详情及修订号。
+
+文档列表和详情提供当前采用的 `metadata_sources` 与动态计算的 `metadata_validation`。后者包含 `is_expired`、`issues`、`requires_confirmation`、`can_publish` 和 `can_publish_after_confirmation`。管理员修改属性后需使用最新的 `metadata_revision` 作为 `revision`。省略的字段保留原值，清空失效日传 `null`。无效日期区间返回 422，版本冲突、未完成核对或过期发布返回 409。确认操作不能解除过期限制。异步任务还会再次校验，须查询任务结果。
+
+`GET /api/citations/{chunk_id}` 公开查询已发布过的可查看依据，返回原文、来源位置和状态。彻底删除后只返回文档 ID、知识块 ID 和删除状态。草稿、待生效新内容、回收站内容和未知 ID 返回 `404`。
+
+检索及引用中的 `page` 仍是开始页。新版可选 `page_end`、`article_number`、`version_label` 和 `effective_date`。现有问答模式、流式事件和引用编号保持兼容。
+
 ## 内部模块契约
 
 | 模块 | 函数/方法 | 输入 | 输出 |
 |---|---|---|---|
-| `kb.parse` | `parse_document(path)` | 文件路径 | `list[ParsedPage]` |
-| `kb.chunk` | `chunk_document(pages, meta, chunk_size, overlap)` | 页文本、文档元数据 | `list[ChunkMetadata]` |
+| `kb.structure` | `parse_structure(path)` | 原件路径 | `ParsedDocument` |
+| `kb.structured_chunks` | `split_blocks(blocks, target, maximum, overlap)` | 结构块、切块尺寸 | `list[StructuredChunk]` |
 | `retrieval.hybrid` | `HybridRetriever.search(query, top_k, filters)` | 查询、条数、过滤 | `list[SearchHit]` |
 | `retrieval.rerank` | `Reranker.score(query, candidates)` | 查询、候选文本 | `list[float]` |
 | `retrieval.cite` | `verify_citations(answer, citations)` | 答案、引用原文 | `list[CitationProblem]` |
@@ -371,6 +357,6 @@
 | `agent.generate` | `AnswerGenerator.generate(query, chunks)` | 查询、知识块 | `GenerationResult` |
 | `agent.sop` | `SOPEngine.step(state, slot, value)` | 会话状态、槽位 | `SOPTurn` |
 | `agent.tools` | `call_tool(name, params, timeout)` | 工具名、参数、超时 | `ToolResult` |
-| `kb.manage` | `ingest_document(path, meta)` | 文件、元数据 | 文档信息、块数、被替代文档 |
-| `kb.manage` | `disable_document(doc_id)` | 文档 ID | 更新后的文档信息 |
-| `kb.manage` | `get_doc_chunks(doc_id)` | 文档 ID | 块列表 |
+| `agent.knowledge.service` | `submit(name, stream, metadata)` | 原件流和文档元数据 | 草稿版本、任务和重复提示 |
+| `agent.knowledge.service` | `search(query, top_k, filters, mode)` | 查询、范围和检索模式 | 当前有效的知识块 |
+| `kb.repositories` | `historical_citation(db, chunk_id)` | 数据库和旧引用 ID | 可查看的出处或删除状态 |

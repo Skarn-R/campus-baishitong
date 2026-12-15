@@ -27,7 +27,7 @@ from agent.api.ask_flow import (
     problems_out,
     sse,
 )
-from agent.api.models import AskCancelRequest, AskCancelResponse, AskRequest, AskResponse
+from agent.api.models import AskCancelRequest, AskCancelResponse, AskRequest, AskResponse, Confidence
 from agent.api.smart import Event, run_smart
 from agent.api.smart_runtime import smart_runtime
 from agent.llm_guard import RetryNotice
@@ -71,6 +71,16 @@ def _legacy(query: str, ablation: str | None, msg_id: str) -> Iterator[Event]:
         answer, confidence = early
         yield "delta", {"text": answer}
     else:
+        service = _state()["service"]
+        live = getattr(service, "live", None)
+        if callable(live):
+            valid = live([hit["chunk_id"] for hit in hits])
+            if any(hit["chunk_id"] not in valid for hit in hits):
+                answer = "资料在回答期间发生变更，请重新查询。"
+                yield "delta", {"text": answer}
+                yield "final", AskResponse(msg_id=msg_id, route=route_name, answer=answer,
+                                           confidence=Confidence(level="low", reason="资料状态已变化"))
+                return
         generation_started = time.perf_counter()
         streamed = _state()["generator"].stream(
             query,
@@ -87,6 +97,11 @@ def _legacy(query: str, ablation: str | None, msg_id: str) -> Iterator[Event]:
         generation_source = generation_source_of(streamed, ablation)
         verification_started = time.perf_counter()
         answer, confidence, problems, citations = finalize_answer(streamed, hits, ablation)
+        if callable(live) and hits:
+            valid = live([hit["chunk_id"] for hit in hits])
+            if len(valid) != len({hit["chunk_id"] for hit in hits}):
+                answer, citations = "资料在回答期间发生变更，请重新查询。", []
+                confidence = Confidence(level="low", reason="资料状态已变化")
         verification_ms = int((time.perf_counter() - verification_started) * 1000)
         common.log_event(logging.INFO, "ask_phase_timing", generation_ms=generation_ms, verification_ms=verification_ms)
     response = AskResponse(

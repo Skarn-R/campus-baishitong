@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from datetime import date
 from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
@@ -68,6 +69,23 @@ class Citation(BaseModel):
     page: int | None = None
     snippet: str
     source_url: str | None = None
+    page_end: int | None = None
+    article_number: str | None = None
+    version_label: str | None = None
+    effective_date: str | None = None
+    source_status: str | None = None
+
+
+class HistoricalCitation(BaseModel):
+    chunk_id: str
+    doc_id: str
+    source_status: str
+    doc_title: str | None = None
+    section_path: str | None = None
+    page: int | None = None
+    page_end: int | None = None
+    article_number: str | None = None
+    snippet: str | None = None
 
 
 class CitationProblemOut(BaseModel):
@@ -123,6 +141,10 @@ class SearchChunk(BaseModel):
     page: int | None = None
     score: float
     source_url: str | None = None
+    page_end: int | None = None
+    article_number: str | None = None
+    version_label: str | None = None
+    effective_date: str | None = None
 
 
 class SearchResponse(BaseModel):
@@ -263,6 +285,38 @@ class StatsResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # 知识库管理
 # ---------------------------------------------------------------------------
+class Publication(BaseModel):
+    processing_id: str = Field(min_length=1, max_length=128)
+    revision: int = Field(ge=1)
+    replaces: str | None = None
+    confirm_metadata: StrictBool = False
+
+
+class DocumentEdit(BaseModel):
+    revision: int = Field(ge=1)
+    title: str | None = Field(default=None, min_length=1, max_length=300)
+    department: str | None = Field(default=None, max_length=120)
+    effective_date: date | None = None
+    expiration_date: date | None = None
+    source_url: str | None = None
+    audience: list[str] = Field(default_factory=list)
+    version_label: str | None = Field(default=None, max_length=100)
+    confirm_processing: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class RechunkRequest(BaseModel):
+    processing_id: str = Field(min_length=1, max_length=128)
+
+
+class JobReceipt(BaseModel):
+    task_id: str
+
+
+class UploadReceipt(JobReceipt):
+    version_id: str
+    duplicate: bool
+
+
 class DocInfo(BaseModel):
     """知识库中的一份文档。"""
 
@@ -287,71 +341,6 @@ class DocsResponse(BaseModel):
     chunks: int
     built_at: str | None = None
     errors: list[dict[str, Any]] = Field(default_factory=list)
-
-
-class UploadResponse(BaseModel):
-    """上传响应。"""
-
-    ok: bool = True
-    task_id: str
-
-
-class IngestRequest(BaseModel):
-    """入库请求。"""
-
-    mode: Literal["full", "incremental"] = "full"
-    dry_run: bool = False
-
-
-class IngestResponse(BaseModel):
-    """入库响应。"""
-
-    ok: bool = True
-    docs: int
-    chunks: int
-
-
-class DocChunk(BaseModel):
-    """文档切块预览。"""
-
-    chunk_id: str
-    page: int | None = None
-    section_path: str = ""
-    text: str
-    status: str = "有效"
-
-
-class DocChunksResponse(BaseModel):
-    """文档切块列表。"""
-
-    doc_id: str
-    chunks: list[DocChunk] = Field(default_factory=list)
-
-
-class DisableResponse(BaseModel):
-    """禁用文档响应。"""
-
-    ok: bool = True
-    doc_id: str
-
-
-class TaskInfo(BaseModel):
-    """入库任务信息。"""
-
-    task_id: str
-    status: str
-    progress: int = 0
-    file: str
-    title: str | None = None
-    message: str | None = None
-    created_at: str
-    finished_at: str | None = None
-
-
-class TaskListResponse(BaseModel):
-    """入库任务列表。"""
-
-    tasks: list[TaskInfo] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

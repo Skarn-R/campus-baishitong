@@ -2,7 +2,8 @@
 """检索层：向量召回 + BM25 召回 + RRF 融合 + 重排。"""
 from __future__ import annotations
 
-from typing import Any, TypedDict
+import logging
+from typing import Any, NotRequired, TypedDict
 
 from retrieval.embed import Embedder
 from retrieval.rerank import Reranker
@@ -20,6 +21,10 @@ class SearchHit(TypedDict):
     page: int | None
     score: float
     source_url: str | None
+    page_end: NotRequired[int | None]
+    article_number: NotRequired[str | None]
+    version_label: NotRequired[str | None]
+    effective_date: NotRequired[str | None]
 
 
 SEARCH_MODES = (None, "hybrid", "vector_only", "bm25_only", "no_rrf", "no_rerank")
@@ -66,11 +71,13 @@ class HybridRetriever:
         reranker: Reranker,
         recall_n: int = 20,
         rrf_k: int = 60,
+        enriched: bool = False,
+        semantic: bool = False,
     ) -> None:
         """保存检索依赖并构建 BM25 索引。
 
         Args:
-            chunks: 知识块列表，字段见 ChunkMetadata。
+            chunks: 知识库查询返回的知识块及其来源元数据。
             embedder: 嵌入模型适配器。
             collection: Chroma 集合；为空时只用 BM25。
             reranker: 重排模型适配器。
@@ -83,8 +90,12 @@ class HybridRetriever:
         self.reranker = reranker
         self.recall_n = recall_n
         self.rrf_k = rrf_k
+        self.enriched = enriched
+        self.semantic = semantic
         self.index_by_id = {chunk["chunk_id"]: index for index, chunk in enumerate(chunks)}
-        self.corpus_tokens = [tokenize(chunk.get("text", "")) for chunk in chunks]
+        self.corpus_tokens = [
+            tokenize(self._search_text(chunk)) for chunk in chunks
+        ]
         self.bm25 = None
         if self.corpus_tokens:
             try:
@@ -93,6 +104,25 @@ class HybridRetriever:
                 self.bm25 = BM25Okapi(self.corpus_tokens)
             except ImportError:
                 self.bm25 = None
+
+    def _search_text(self, chunk: dict[str, Any]) -> str:
+        if not self.enriched:
+            return chunk.get("text", "")
+        return "\n".join(str(chunk[key]) for key in ("doc_title", "section_path", "article_number", "text")
+                         if chunk.get(key))
+
+    def _metadata_recall(self, query: str, filters: dict[str, Any] | None) -> list[tuple[str, float]]:
+        normalized = "".join(query.lower().split())
+        matched = []
+        for chunk in self.chunks:
+            if not self._passes_filters(chunk, filters):
+                continue
+            keys = [str(chunk.get(key) or "").lower().replace(" ", "")
+                    for key in ("doc_title", "article_number")]
+            score = sum(len(key) for key in keys if len(key) >= 2 and key in normalized)
+            if score:
+                matched.append((chunk["chunk_id"], float(score)))
+        return sorted(matched, key=lambda item: -item[1])[:10]
 
     def _passes_filters(self, chunk: dict[str, Any], filters: dict[str, Any] | None) -> bool:
         status = chunk.get("status")
@@ -137,12 +167,21 @@ class HybridRetriever:
         if self.collection is None or not self.chunks:
             return []
         try:
+            metadata: dict[str, Any] = {}
+            if self.enriched:
+                processing = sorted({chunk["processing_id"] for chunk in self.chunks
+                                     if self._passes_filters(chunk, filters) and chunk.get("processing_id")})
+                if not processing:
+                    return []
+                metadata["where"] = {"processing": {"$in": processing}}
             result = self.collection.query(
                 query_embeddings=[self.embedder.embed_query(query)],
                 n_results=self.recall_n,
                 include=["distances"],
+                **metadata,
             )
         except Exception:
+            logging.getLogger("campus_guide").warning("向量召回失败，本次查询使用可用的关键词结果", exc_info=True)
             return []
         ids = (result.get("ids") or [[]])[0]
         distances = (result.get("distances") or [[]])[0]
@@ -210,18 +249,36 @@ class HybridRetriever:
             return []
         vector_hits = [] if mode == "bm25_only" else self._vector_recall(query, filters)
         bm25_hits = [] if mode == "vector_only" else self._bm25_recall(query, filters)
+        metadata = self._metadata_recall(query, filters) if self.enriched and mode in (None, "hybrid") else []
         candidates = self._candidates_by_mode(
             vector_hits, bm25_hits, mode, limit=max(top_k * 4, self.recall_n)
         )
+        if metadata:
+            fused = rrf_scores(vector_hits, bm25_hits, self.rrf_k)
+            for position, (chunk_id, _) in enumerate(metadata, 1):
+                fused[chunk_id] = fused.get(chunk_id, 0.0) + 1.0 / (self.rrf_k + position)
+            candidates = [self.chunks[self.index_by_id[key]] for key in
+                          sorted(fused, key=fused.__getitem__, reverse=True)[:max(top_k * 4, self.recall_n)]]
         if not candidates:
             return []
-        relevance = self.reranker.score(query, [candidate.get("text", "") for candidate in candidates])
+        relevance = self.reranker.score(query, [self._search_text(candidate) for candidate in candidates])
         if mode in (None, "hybrid"):
+            if self.semantic:
+                similarities = dict(vector_hits)
+                relevance = [
+                    max(score, max(0.0, similarities.get(row["chunk_id"], 0.0) - .40) * .8)
+                    for row, score in zip(candidates, relevance, strict=True)
+                ]
             scored = sorted(zip(candidates, relevance), key=lambda item: -item[1])
         else:
             scored = list(zip(candidates, relevance))
         hits: list[SearchHit] = []
-        for chunk, score in scored[:top_k]:
+        seen = set()
+        for chunk, score in scored:
+            identity = (chunk.get("doc_id"), chunk.get("section_path"), chunk.get("text"))
+            if self.enriched and identity in seen:
+                continue
+            seen.add(identity)
             hits.append(
                 {
                     "chunk_id": chunk["chunk_id"],
@@ -234,4 +291,11 @@ class HybridRetriever:
                     "source_url": chunk.get("source_url"),
                 }
             )
+            if self.enriched:
+                hits[-1]["page_end"] = chunk.get("page_end")
+                hits[-1]["article_number"] = chunk.get("article_number")
+                hits[-1]["version_label"] = chunk.get("version_label")
+                hits[-1]["effective_date"] = chunk.get("effective_date")
+            if len(hits) == top_k:
+                break
         return hits

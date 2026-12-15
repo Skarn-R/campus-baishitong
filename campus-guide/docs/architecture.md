@@ -25,7 +25,7 @@ web/app.py
 agent/api/                     ← 接口层（按业务域拆分的 router 包）
     ├── __init__.py            组装 app、访问日志中间件、启动预热
     ├── models.py              全部请求/响应模型（字段唯一来源）
-    ├── common.py              运行时状态、知识库加载、入库任务、日志
+    ├── common.py              运行时状态、知识库服务绑定、日志
     ├── security.py            口令校验、令牌签发、require_admin
     ├── ask_flow.py            路由→检索→生成→引用校验的流程编排
     └── routers/               search / ask / sop / tools / kb / notices / campus / auth / logs / eval / ops
@@ -40,7 +40,7 @@ retrieval/service.py
 retrieval/hybrid.py · retrieval/rerank.py · retrieval/cite.py
     │
     ▼
-kb/parse.py · kb/clean.py · kb/chunk.py
+kb/structure.py · kb/structured_chunks.py · kb/repositories.py
 ```
 
 约束：
@@ -60,14 +60,15 @@ kb/parse.py · kb/clean.py · kb/chunk.py
 | `routers/ask.py` | 问答 | `POST /api/ask`、`POST /api/ask/{request_id}/cancel` |
 | `routers/sop.py` | 办事向导 | `GET /api/matters`、`POST /api/sop/*` |
 | `routers/tools.py` | 工具 | `GET /api/tools/{name}` |
-| `routers/kb.py` | 知识库管理 | `/api/upload`、`/api/ingest`、`/api/docs*`、`/api/admin/tasks*` |
+| `routers/kb.py` | 公开文档与历史引用 | `/api/docs`、`/api/citations/{chunk_id}` |
+| `routers/kb_admin.py` | 知识库管理 | `/api/admin/kb/*` |
 | `routers/notices.py` | 通知 | `GET /api/notices`、`/api/admin/notices*` |
 | `routers/campus.py` | 校园内容 | `GET /api/campus/{section}`、`PUT /api/admin/campus/{section}` |
 | `routers/auth.py` | 管理认证 | `POST /api/admin/login`、`POST /api/admin/logout` |
 | `routers/logs.py` | 日志管理 | `/api/admin/logs*` |
 | `routers/eval.py` | 评测 | `GET /api/eval/summary` |
 
-新增接口时先在 `models.py` 定义模型，再注册路由并同步 `docs/api.md`。`tests/test_api_routers.py` 校验 28 个唯一路径和 32 个 HTTP 操作。
+新增接口时定义模型、注册路由并同步 `docs/api.md`。`tests/test_api_routers.py` 校验路径和操作。
 
 ## 校园内容
 
@@ -97,35 +98,28 @@ kb/parse.py · kb/clean.py · kb/chunk.py
 | `CHAT_CONTEXT_TURNS`、`CHAT_CONTEXT_MAX_CHARS` | 3、1500 | 近期对话轮数与字符预算 |
 
 ```text
-data/raw/*.pdf|docx|txt
-    │ kb/parse.py
-    ▼
-data/parsed/*（保留页码）
-    │ kb/clean.py
-    ▼
-清洗后文本
-    │ kb/chunk.py
-    ▼
-data/chunks.jsonl（13 字段元数据）
-    │ 建索引
-    ▼
-Chroma 向量库 + BM25 索引
-    │ retrieval/
-    ▼
-候选知识块（带页码与章节）
-    │ agent/
-    ▼
-结构化回答卡片
+公开原件 → 草稿及持久化解析任务
+                 ↓
+kb/structure.py → kb/structured_chunks.py → SQLite 处理版本
+                                                   ↓
+                                    管理员确认 → 索引准备和校验
+                                                   ↓
+                                             提交发布状态
+                                                   ↓
+                                   Chroma + BM25 → 检索及问答
 ```
 
 ## 当前实现状态
 
-- 知识层：`parse` / `clean` / `chunk` / `build_all` 已实现；示例文档 3 篇切出 16 块。
-- 检索层：向量嵌入默认使用 `LocalHashEmbedder`（字符 bigram 哈希向量），可选本地 bge；向量召回与 BM25 经 RRF 融合，再用 `LocalOverlapReranker` 词面重排。Chroma 持久化，集合为空时 BM25 仍可从知识块文件工作，不能仅凭问答接口可用判定向量索引正常。
+- 知识层以 SQLite 保存版本、解析结构、知识块、任务和事件。原件按内容摘要保存。应用层在 `agent/knowledge/` 协调解析、发布和索引。
+- 检索层以有效语料构建 BM25，融合 Chroma、标题及条款召回。Hash 是默认嵌入，可切换本地 BGE。索引根据嵌入配置绑定，构建失败时保留旧集合。
 - 编排层使用规则路由和材料约束生成。模型不可用时，智能问答提供切换入口，兼容问答沿用抽取式兜底。
 - 管理认证：`.env` 的 `ADMIN_PASSWORD` 明文兼容值或 `ADMIN_PASSWORD_HASH` scrypt 哈希 + 内存 token（默认 8h）+ `X-Admin-Token`；当前受保护接口要求二者至少配置一个。
-- 知识库管理：异步上传任务、单文档增量索引、同标题自动版本替代、禁用/切块预览。
-- 接口覆盖 28 个唯一路径、32 个 HTTP 操作。天气接入 Open-Meteo，校历、电话和空教室暂返回 501。
+- 知识库管理支持预览发布、明确的版本替代关系、定时生效、禁用、回收站、在线数据清理和索引校验。操作及迁移流程见 [知识库维护](knowledge.md)。
+- 元数据规则第 3 版增加标题建议。提取器依次检查文头、开头的标题块或独立标题、原文件名。`DraftIngestion._apply_suggestions` 统一处理首次解析和重新解析。旧记录缺少标题来源时，使用旧结构块复核自动标题，保留人工编辑值。
+- `DraftIngestion.process` 在结构解析后、切块前调用 `kb.metadata.extractor.extract`。文头与正文候选保留来源块，`headers.py` 根据字段别名和本站栏目识别网页元数据。先解析有效期及相对起算依据，再处理发布日期占位、默认值和日期冲突。识别结果随处理版本、原文块、知识块及任务完成状态一起提交。人工填写优先。待发布稿重新解析时按原值和来源逐项检查，保护人工值及已确认版本。
+- `kb.versions.check_publication` 在提交任务、预写向量前和发布事务内检查处理版本归属、修订号、日期及确认状态。首次发布失败会撤销草稿预写向量。错过全部有效期的待生效版本直接过期，保留尚有效的原版本。
+- 天气接入 Open-Meteo，校历、电话和空教室暂返回 501。
 - 智能问答的逐句模式通过 SSE 发送正文及出处，正常结束时以 `final` 为准。断流或取消时，前端保留已收到的核验内容。进度反映当前实际处理阶段，计时从提交开始。
 - FastAPI 生命周期管理智能问答的异步模型连接池及检索线程池。兼容问答使用同步客户端，两条路径共享模型并发额度。智能问答仅在上游输出有效正文前重试连接失败、429、502、503，读超时和开始生成后的断流不重放。`agent/api/ask_sessions.py` 在本进程管理取消，主动取消及 SSE 断开会停止上游读取。已经在运行的同步检索会执行完毕，取消后不会继续调用模型。网关内部是否停止计算由服务商决定。
 - 通知：`kb/notices.py` 存储，`data/notices.json`；手动发布 + 文档入库/替代/禁用自动生成；侧栏显示最新 3 条，详情与“全部通知”用弹窗。

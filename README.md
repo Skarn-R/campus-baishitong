@@ -39,11 +39,7 @@ py -3.11 -m venv .venv
 copy .env.example .env
 ```
 
-在 `.env` 中按需配置 DeepSeek API 密钥和管理员口令。密钥等本机配置不得提交到版本库。将需要检索的制度资料放入 `campus-guide/data/raw/`，然后构建知识库：
-
-```bat
-.venv\Scripts\python.exe -m kb.build_all --raw-dir data/raw --mode full
-```
+在 `.env` 中按需配置 DeepSeek API 密钥和管理员口令。密钥和本地原件不得提交。新资料通过管理后台上传，经预览确认后发布。备份和恢复步骤见知识库维护手册。
 
 分别启动后端和前端：
 
@@ -83,7 +79,7 @@ copy .env.example .env
 ## 核心功能
 
 - 智能问答由 `agent/query_planner.py` 解析任务，`agent/evidence.py` 分配资料，`agent/api/smart.py` 汇总核验结果。接口支持 JSON 和 SSE，智能问答默认每轮预算 60 秒，最多两次模型逻辑调用。原有调用方省略 `profile` 即可使用兼容流程。
-- 知识库管理：上传并异步入库、文档解析与分块预览、版本替代和失效管理。
+- 知识库管理支持批量上传、原件和切块预览、确认发布、定时生效、回收站、持久化任务和索引维护。支持中文网页头和英文 Markdown 元数据，本地识别文档标题、发布部门、发布日期、生效日及失效日。缺少明确生效日时，管理端依次采用发布日期、北京时间上传日。过期文档禁止发布。详见[识别与审核规则](campus-guide/docs/knowledge.md#元数据识别与审核)。
 - 办事向导：由 YAML 描述事项与槽位，逐项收集信息后生成步骤和材料清单。
 - 校园内容：速查与校园生活内容独立存于 SQLite，前台浏览，管理端按版本提交修改。
 - 通知、反馈、天气、日志和评测：提供对应 API 与管理界面。天气使用 Open-Meteo，其余尚未接通数据源的校历、电话和空教室工具返回 501。
@@ -109,13 +105,14 @@ FastAPI agent/api/ ──▶ agent/ 编排、生成、办事状态机与工具
                    原始资料 → 知识块 → Chroma + BM25
 ```
 
-`web/` 和 `eval/` 通过 HTTP 使用后端。`kb/` 不应反向依赖 `agent/` 或 `retrieval/`。接口请求与响应模型集中在 `agent/api/models.py`，应用入口负责装配各业务路由。知识块 `ChunkMetadata` 是知识构建、检索、引用和评测之间共享的数据约定。
+`web/` 和 `eval/` 通过 HTTP 使用后端。`kb/` 不应反向依赖 `agent/` 或 `retrieval/`。接口请求与响应模型集中在 `agent/api/models.py`，应用入口负责装配各业务路由。结构化解析、切块和引用数据由 SQLite 统一管理，Chroma 索引可从库中重建。
 
 ## 开发文档
 
 - [AGENTS.md](AGENTS.md)：开发约定、依赖边界、关键入口和验证命令。
 - [接口契约](campus-guide/docs/api.md)：路由、请求和响应字段。
 - [架构说明](campus-guide/docs/architecture.md)：分层职责、依赖方向和主要数据流。
+- [知识库迁移与维护](campus-guide/docs/knowledge.md)
 - [评测报告](campus-guide/eval/report.md)：最近一次生成的基线评测数据与判定口径。
 - [评测题库字段说明](campus-guide/data/eval/README.md)：评测 CSV 的字段定义。
 

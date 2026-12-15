@@ -6,7 +6,8 @@
     - `routers/ask.py`      问答        POST /api/ask（含 SSE）
     - `routers/sop.py`      办事向导    /api/matters、/api/sop/*
     - `routers/tools.py`    工具        GET /api/tools/{name}
-    - `routers/kb.py`       知识库管理  /api/docs、/api/upload、/api/ingest、入库任务
+    - `routers/kb.py`       公开文档与引用  /api/docs、/api/citations/*
+    - `routers/kb_admin.py` 知识库管理  /api/admin/kb/*
     - `routers/notices.py`  通知        /api/notices、/api/admin/notices
     - `routers/campus.py`   校园内容    /api/campus/*、/api/admin/campus/*
     - `routers/auth.py`     管理认证    /api/admin/login、/api/admin/logout
@@ -32,9 +33,12 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 
-from agent.api.common import API_VERSION, close_llm_clients, get_state, log_event
-from agent.api.routers import ask, auth, campus, eval as eval_router, kb, logs, notices, ops, search, sop, tools
+import config
+from agent.api.common import API_VERSION, bind_knowledge, close_llm_clients, get_state, log_event
+from agent.api.routers import ask, auth, campus, eval as eval_router, kb, kb_admin, logs, notices, ops, search, sop, tools
 from agent.api.smart_runtime import SmartRuntime
+from agent.knowledge.service import KnowledgeService
+from kb.database import KnowledgeDatabase
 
 # 日志管理接口自身的访问不写日志，避免“删日志的日志”反复重建文件。
 _LOG_SKIP_PREFIXES = ("/api/admin/logs",)
@@ -42,16 +46,24 @@ _LOG_SKIP_PREFIXES = ("/api/admin/logs",)
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """服务启动后在后台预热索引，避免第一次提问时才加载 Chroma 与 BM25。"""
-    await asyncio.to_thread(get_state)
-    runtime = SmartRuntime()
-    _app.state.smart_runtime = runtime
-    try:
-        yield
-    finally:
-        await runtime.close()
-        del _app.state.smart_runtime
-        close_llm_clients()
+    """后端持有知识库单进程所有权，并管理工作线程和连接池。"""
+    database = KnowledgeDatabase(config.kb_database_path())
+    with database.owner():
+        knowledge = await asyncio.to_thread(KnowledgeService.from_config, database=database)
+        runtime = SmartRuntime()
+        _app.state.smart_runtime = runtime
+        bind_knowledge(knowledge)
+        try:
+            await asyncio.to_thread(knowledge.prepare_startup)
+            await asyncio.to_thread(knowledge.worker.start)
+            await asyncio.to_thread(get_state)
+            yield
+        finally:
+            await runtime.close()
+            await asyncio.to_thread(knowledge.close)
+            del _app.state.smart_runtime
+            close_llm_clients()
+            bind_knowledge(None)
 
 
 app = FastAPI(
@@ -102,6 +114,7 @@ for _router in (
     sop.router,
     tools.router,
     kb.router,
+    kb_admin.router,
     notices.router,
     campus.router,
     auth.router,
@@ -122,16 +135,7 @@ from agent.api.ask_flow import (  # noqa: E402
     plan_ask,
     split_coordinated_query,
 )
-from agent.api.common import (  # noqa: E402
-    create_task,
-    load_chunks,
-    load_docs,
-    record_latency,
-    reload_state,
-    run_ingest_task,
-    task_list,
-    update_task,
-)
+from agent.api.common import record_latency  # noqa: E402
 from agent.api.models import *  # noqa: E402,F401,F403
 from agent.api.security import (  # noqa: E402
     hash_password,
@@ -146,9 +150,6 @@ from agent.api.security import (  # noqa: E402
 __all__ = [
     "app",
     "API_VERSION",
-    "load_chunks",
-    "load_docs",
-    "reload_state",
     "get_state",
     "plan_ask",
     "grade",
@@ -169,7 +170,5 @@ _grade = grade
 
 if __name__ == "__main__":
     import uvicorn
-
-    import config
 
     uvicorn.run(app, host=config.api_host(), port=config.api_port())

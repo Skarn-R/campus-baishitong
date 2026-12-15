@@ -142,10 +142,6 @@ def embedding_model() -> str:
 
 
 # ---- 检索 ----
-def vector_store_dir() -> Path:
-    return Path(_get("VECTOR_STORE_DIR", "data/chroma"))
-
-
 def recall_n() -> int:
     return max(1, _int("RECALL_N", 20))
 
@@ -160,11 +156,6 @@ def rrf_k() -> int:
 
 def refuse_score() -> float:
     return _float("REFUSE_SCORE", 0.15)
-
-
-def min_chunk_chars() -> int:
-    """切块时的最小字符数；低于此值的块会并入上一块而非静默丢弃。"""
-    return max(1, _int("MIN_CHUNK_CHARS", 12))
 
 
 # ---- 接口 ----
@@ -205,20 +196,48 @@ def _path(key: str, default: str) -> Path:
     return Path(_get(key, default) or default)
 
 
-def raw_dir() -> Path:
-    return _path("RAW_DIR", "data/raw")
-
-
-def parsed_dir() -> Path:
-    return _path("PARSED_DIR", "data/parsed")
-
-
-def chunks_path() -> Path:
-    return _path("CHUNKS_PATH", "data/chunks.jsonl")
-
-
 def campus_db_path() -> Path:
     return _path("CAMPUS_DB_PATH", "data/campus.sqlite3")
+
+
+def project_path(path: Path) -> Path:
+    """将配置中的相对路径定位到主项目。"""
+    return ROOT / path
+
+
+def kb_database_path() -> Path:
+    path = _path("KB_DATABASE_PATH", "data/knowledge.sqlite3")
+    if path.anchor and not path.is_absolute():
+        raise ValueError(f"KB_DATABASE_PATH 必须是相对于主项目的路径或完整绝对路径：{path}")
+    return project_path(path)
+
+
+def kb_original_dir() -> Path:
+    return project_path(_path("KB_ORIGINAL_DIR", "data/originals"))
+
+
+def kb_backup_dir() -> Path:
+    return project_path(_path("KB_BACKUP_DIR", "data/backups"))
+
+
+def kb_vector_dir() -> Path:
+    return project_path(_path("KB_VECTOR_DIR", "data/knowledge_vectors"))
+
+
+def kb_max_file_bytes() -> int:
+    return max(1, _int("KB_MAX_FILE_MB", 20)) * 1024 * 1024
+
+
+def kb_chunk_max_chars() -> int:
+    return max(100, min(790, _int("KB_CHUNK_MAX_SIZE", 700)))
+
+
+def kb_chunk_target_chars() -> int:
+    return min(kb_chunk_max_chars(), max(50, _int("KB_CHUNK_TARGET_SIZE", 450)))
+
+
+def kb_chunk_overlap_chars() -> int:
+    return min(kb_chunk_target_chars() // 3, _int("KB_CHUNK_OVERLAP", 80))
 
 
 def eval_path() -> Path:

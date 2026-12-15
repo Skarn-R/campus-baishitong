@@ -11,6 +11,7 @@ import math
 import zlib
 from abc import ABC, abstractmethod
 from collections import Counter
+from threading import Lock
 from typing import Any
 
 from retrieval.text import tokenize
@@ -98,6 +99,7 @@ class LocalEmbedder(Embedder):
         """懒加载 sentence-transformers 模型。"""
         self.model_name = model_name
         self._model = None
+        self._lock = Lock()
 
     def _load(self) -> Any:
         if self._model is None:
@@ -107,17 +109,40 @@ class LocalEmbedder(Embedder):
                 raise RuntimeError(
                     "bge 嵌入需要 sentence-transformers，请先执行：pip install sentence-transformers>=3.0"
                 ) from exc
-            self._model = SentenceTransformer(self.model_name)
+            self._model = SentenceTransformer(self.model_name, device="cpu", local_files_only=True)
         return self._model
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         """批量编码文本为归一化向量。"""
-        return self._load().encode(texts, normalize_embeddings=True).tolist()
+        with self._lock:
+            model = self._load()
+            tokenizer = model.tokenizer
+            budget = model.max_seq_length - tokenizer.num_special_tokens_to_add(pair=False)
+            if budget <= 0:
+                raise RuntimeError("BGE 模型的输入长度无效")
+            tokenized = tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]
+            passages, owners = [], []
+            for index, (text, ids) in enumerate(zip(texts, tokenized, strict=True)):
+                if len(ids) <= budget:
+                    passages.append(text)
+                    owners.append(index)
+                    continue
+                for start in range(0, len(ids), max(1, budget - 32)):
+                    passages.append(tokenizer.decode(ids[start:start + budget], skip_special_tokens=True))
+                    owners.append(index)
+                    if start + budget >= len(ids):
+                        break
+            vectors = model.encode(passages, normalize_embeddings=True)
+            result = [[0.0] * len(vectors[0]) for _ in texts] if texts else []
+            for index, vector in zip(owners, vectors, strict=True):
+                for j, value in enumerate(vector):
+                    result[index][j] += float(value)
+            return [[value / (math.hypot(*vector) or 1) for value in vector] for vector in result]
 
     def embed_query(self, text: str) -> list[float]:
         """编码单条查询（加查询前缀，提升 bge 检索效果）。"""
         prefixed = f"为这个句子生成表示以用于检索相关文章：{text}"
-        return self._load().encode([prefixed], normalize_embeddings=True).tolist()[0]
+        return self.embed_texts([prefixed])[0]
 
 
 def create_embedder(provider: str | None = None, model: str | None = None) -> Embedder:

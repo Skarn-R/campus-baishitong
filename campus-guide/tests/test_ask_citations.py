@@ -86,3 +86,16 @@ def test_all_numbers_must_match_each_source():
         1: "申请费5元，60日内提交", 2: "申请费，限期内提交", 3: "申请费5.0元，30日内提交",
     })
     assert [p["idx"] for p in problems] == [1, 2]
+
+
+def test_citations_reject_inverted_obligation_limits_and_scope():
+    from retrieval.cite import verify_section
+
+    for statement, source in (
+        ("办理校园卡补办需要提交学生证", "办理校园卡补办不需要提交学生证。"),
+        ("补助标准为500元", "学生补助标准最高不超过500元。"),
+        ("学生可以申请补助", "补助仅适用于研究生，研究生可以申请补助。"),
+        ("应在5天内提交申请", "应在5个工作日内提交申请。"),
+    ):
+        accepted, problems = verify_section(statement + "[1]。", {1: source})
+        assert not accepted and problems

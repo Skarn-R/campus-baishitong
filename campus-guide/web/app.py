@@ -89,11 +89,10 @@ def _perform_request(
         headers["X-Admin-Token"] = token
     if headers:
         kwargs["headers"] = headers
-    # 问答要等大模型返回（后端最长 60 秒后降级为抽取式），上传/重建索引也较慢，
-    # 其余接口 5 秒内应当返回。
+    # 问答等待上游模型，上传还需传输原件。索引任务由后端异步执行。
     if path == "/api/ask":
         timeout = 90.0
-    elif path in ("/api/upload", "/api/ingest"):
+    elif method == "POST" and path == "/api/admin/kb/documents":
         timeout = 60.0
     else:
         timeout = 5.0
@@ -123,7 +122,8 @@ def api_request(method: str, path: str, admin: bool = False, **kwargs: Any) -> t
     """
     token = st.session_state.get("admin_token")
     # 仅对无副作用、无额外请求头参数的 GET 走短缓存，写操作保持实时。
-    cacheable = method == "GET" and set(kwargs) <= {"params"}
+    live_path = path.startswith(("/api/admin/kb/", "/api/citations/"))
+    cacheable = method == "GET" and not live_path and set(kwargs) <= {"params"}
     if cacheable:
         params = kwargs.get("params") or {}
         return _cached_get(path, json.dumps(params, sort_keys=True, default=str), admin, token or "")
@@ -146,7 +146,7 @@ def campus_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
     raise RuntimeError(f"校园内容请求失败（{status or '连接失败'}）：{detail}")
 
 
-def render_sources(citations: list[dict[str, Any]]) -> None:
+def render_sources(citations: list[dict[str, Any]], message_key: str) -> None:
     """按文件归并已通过校验的块，保留正文中的原始编号。"""
     st.markdown(
         '<div class="cg-source-panel"><div class="cg-source-heading">参考出处 '
@@ -163,6 +163,11 @@ def render_sources(citations: list[dict[str, Any]]) -> None:
         with st.expander(f'{first["doc_title"]} · {indices}', expanded=True):
             for block in blocks:
                 page = f'第 {block["page"]} 页' if block.get("page") else "原文"
+                if block.get("page") and block.get("page_end") and block["page_end"] != block["page"]:
+                    page = f'第 {block["page"]}–{block["page_end"]} 页'
+                article = block.get("article_number")
+                if article:
+                    page += f" · {html.escape(article)}"
                 st.markdown(
                     f'<div class="cg-source-meta">[{block["idx"]}] {page} · '
                     f'{html.escape(block.get("section_path", ""))}</div>',
@@ -172,6 +177,16 @@ def render_sources(citations: list[dict[str, Any]]) -> None:
                     f'<blockquote class="cg-source-block">{html.escape(block["snippet"])}</blockquote>',
                     unsafe_allow_html=True,
                 )
+                if st.button(f"核对出处 [{block['idx']}]", key=f"cite_{message_key}_{block['idx']}"):
+                    status, source = api_request("GET", f"/api/citations/{block['chunk_id']}")
+                    if status == 200:
+                        st.caption(source["source_status"])
+                        if source.get("snippet"):
+                            st.text(source["snippet"])
+                    elif status == 404:
+                        st.info("此出处目前不可查看。")
+                    else:
+                        st.warning("暂时无法查询出处状态。")
             if first.get("source_url"):
                 st.caption(first["source_url"])
     st.markdown('</div>', unsafe_allow_html=True)
@@ -235,7 +250,7 @@ def render_chat_stream() -> None:
             if part["answer"]:
                 st.text(f"{part['topic']}：{part['answer']}")
         if job.citations:
-            render_sources([job.citations[i] for i in sorted(job.citations)])
+            render_sources([job.citations[i] for i in sorted(job.citations)], "stream")
         controls = st.columns(2)
         if controls[0].button("停止回答", key="stop_chat_stream"):
             _stop_chat_stream(keep_answer=True)
@@ -413,7 +428,7 @@ def render_answer(message: dict[str, Any], msg_idx: int, include_answer: bool = 
                 st.caption(st.session_state[feedback_key])
     if citations:
         with columns[1]:
-            render_sources(citations)
+            render_sources(citations, str(msg_idx))
 
 
 def render_chat() -> None:
@@ -624,165 +639,33 @@ def render_admin_overview() -> None:
     )
 
 
+def _download_knowledge_file(path: str) -> tuple[str, bytes] | None:
+    from email.message import Message
+
+    try:
+        with httpx.Client(base_url=API_BASE_URL, timeout=60, trust_env=config.use_system_proxy(API_BASE_URL)) as client:
+            response = client.get(path, headers={"X-Admin-Token": st.session_state.get("admin_token") or ""})
+            response.raise_for_status()
+    except httpx.HTTPError as exc:
+        st.error(f"读取原件失败 {exc}")
+        return None
+    disposition = Message()
+    disposition["Content-Disposition"] = response.headers.get("Content-Disposition", "")
+    return disposition.get_filename() or "原始资料", response.content
+
+
 def render_admin_kb() -> None:
-    """管理后台 · 知识库管理：上传、元数据、重建、文档与切块。"""
-    render_page_head(
-        "ADMIN · KNOWLEDGE BASE", "知识库管理",
-        "上传资料后补充发布部门与生效日期；入库任务会在后台异步完成。",
-    )
-    st.markdown('<div class="cg-section">上传资料</div>', unsafe_allow_html=True)
-    st.caption("支持 .pdf / .docx / .txt / .md；部门与生效日期必填，标题留空自动提取。")
-    uploaded = st.file_uploader(
-        "选择文件", type=["pdf", "docx", "txt", "md"], label_visibility="collapsed"
-    )
-    c1, c2 = st.columns(2)
-    with c1:
-        dept = st.text_input("发布部门 *", key="upload_dept")
-        title = st.text_input("文档标题（可选）", key="upload_title")
-    with c2:
-        effective_date = st.text_input("生效日期 *（YYYY-MM-DD）", key="upload_date")
-        audience = st.text_input("适用人群（可选，逗号分隔）", key="upload_audience")
-    source_url = st.text_input("来源链接（可选）", key="upload_source")
+    from web.knowledge import render_documents
 
-    can_upload = uploaded is not None and bool(dept.strip()) and bool(effective_date.strip())
-    if st.button("上传并入库", width="stretch", disabled=not can_upload):
-        files = {
-            "file": (
-                uploaded.name,
-                uploaded.getvalue(),
-                uploaded.type or "application/octet-stream",
-            )
-        }
-        form = {
-            "dept": dept.strip(),
-            "effective_date": effective_date.strip(),
-        }
-        if title.strip():
-            form["title"] = title.strip()
-        if audience.strip():
-            form["audience"] = audience.strip()
-        if source_url.strip():
-            form["source_url"] = source_url.strip()
-        status, data = api_request("POST", "/api/upload", admin=True, files=files, data=form)
-        if status == 200 and isinstance(data, dict):
-            st.success(f"已创建入库任务：{data.get('task_id')}，请到“入库任务”查看进度。")
-        elif status == 401:
-            st.error(SESSION_EXPIRED)
-        elif status == 503:
-            st.error("后端未配置 ADMIN_PASSWORD。")
-        else:
-            st.error(f"上传失败：{status} {data}")
-
-    if st.button("全量重新入库", width="stretch"):
-        status, data = api_request("POST", "/api/ingest", admin=True, json={"mode": "full"})
-        if status == 200 and isinstance(data, dict):
-            st.success(f"重建完成：{data.get('docs', '?')} 篇 / {data.get('chunks', '?')} 块")
-            st.rerun()
-        elif status == 401:
-            st.error(SESSION_EXPIRED)
-        else:
-            st.error(f"入库失败：{status} {data}")
-
-    st.code("data/raw → parse → clean → chunk → Chroma + BM25", language="text")
-    status, data = api_request("GET", "/api/docs")
-    st.markdown('<div class="cg-section">知识库 · 文档</div>', unsafe_allow_html=True)
-    if status != 200 or not isinstance(data, dict):
-        st.error(f"无法获取文档列表：{status} {data}")
-        return
-    docs = data.get("docs", [])
-    if not docs:
-        st.info("知识库为空。上传文件后等待入库任务完成。")
-        return
-
-    display = [
-        {**doc, "audience": "、".join(doc.get("audience") or [])}
-        for doc in docs
-    ]
-    st.dataframe(display, width="stretch", hide_index=True)
-
-    options = {f"{doc.get('title', '')}（{doc.get('doc_id', '')}）": doc for doc in docs}
-    choice = st.selectbox("选择文档进行操作", list(options))
-    selected = options[choice]
-    doc_id = selected.get("doc_id", "")
-
-    if st.button("查看切块"):
-        chunk_status, chunk_data = api_request(
-            "GET", f"/api/docs/{doc_id}/chunks", admin=True
-        )
-        if chunk_status == 200 and isinstance(chunk_data, dict):
-            st.session_state.preview_doc = doc_id
-            st.session_state.preview_chunks = chunk_data.get("chunks", [])
-        elif chunk_status == 401:
-            st.error(SESSION_EXPIRED)
-        else:
-            st.error(f"获取切块失败：{chunk_status} {chunk_data}")
-
-    if st.session_state.get("preview_doc") == doc_id:
-        chunks = st.session_state.get("preview_chunks", [])
-        st.caption(f"共 {len(chunks)} 块")
-        for chunk in chunks:
-            label = f"{chunk.get('chunk_id')} · {chunk.get('section_path') or '正文'} · {chunk.get('status', '有效')}"
-            with st.expander(label):
-                st.write(chunk.get("text", ""))
-
-    confirm = st.checkbox(
-        "我确认禁用该文档（不会物理删除原文）", key=f"confirm_disable_{doc_id}"
-    )
-    if st.button("禁用文档", disabled=not confirm):
-        disable_status, disable_data = api_request(
-            "POST", f"/api/docs/{doc_id}/disable", admin=True
-        )
-        if disable_status == 200:
-            st.success("文档已标记为已失效，并已从检索中排除。")
-            st.rerun()
-        elif disable_status == 401:
-            st.error(SESSION_EXPIRED)
-        else:
-            st.error(f"禁用失败：{disable_status} {disable_data}")
+    render_page_head("ADMIN", "知识库管理", "上传公开资料，核对原文和知识块后发布。")
+    render_documents(api_request, _download_knowledge_file)
 
 
 def render_admin_tasks() -> None:
-    """管理后台 · 入库任务。"""
-    render_page_head(
-        "ADMIN · INGEST JOBS", "入库任务",
-        "查看每份资料的处理进度、结果和耗时。",
-    )
-    st.markdown('<div class="cg-section">任务列表 / JOBS</div>', unsafe_allow_html=True)
-    if st.button("刷新任务", key="tasks_refresh"):
-        _clear_cache()
-        st.rerun()
-    status, data = api_request("GET", "/api/admin/tasks", admin=True)
-    if status == 200 and isinstance(data, dict):
-        tasks = data.get("tasks", [])
-        if tasks:
-            st.dataframe(
-                [
-                    {
-                        "文件": task.get("file") or "—",
-                        "标题": task.get("title") or "—",
-                        "状态": task.get("status") or "—",
-                        "进度": int(task.get("progress") or 0),
-                        "创建时间": task.get("created_at") or "—",
-                        "完成时间": task.get("finished_at") or "—",
-                        "说明": task.get("message") or "",
-                    }
-                    for task in tasks
-                ],
-                width="stretch",
-                hide_index=True,
-                column_config={
-                    "进度": st.column_config.ProgressColumn(
-                        "进度", min_value=0, max_value=100, format="%d%%"
-                    ),
-                },
-            )
-        else:
-            st.info("还没有入库任务。上传文档后这里会显示解析与建索引进度。")
-    elif status == 401:
-        st.warning(SESSION_EXPIRED)
-    else:
-        st.error(f"无法获取任务：{status} {data}")
+    from web.knowledge import render_tasks
 
+    render_page_head("ADMIN", "入库任务", "查看知识库任务进度、失败原因和处理结果。")
+    render_tasks(api_request)
 
 def _notice_form_fields(prefix: str, notice: dict[str, Any] | None, doc_options: dict[str, str]) -> dict[str, Any]:
     """渲染发布/编辑通知的表单控件，返回用户填写的值（需在 st.form 内调用）。"""

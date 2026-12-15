@@ -14,10 +14,13 @@ os.environ.setdefault(
 
 
 @pytest.fixture(autouse=True)
-def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate_env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """每个测试用例独立运行：清空 DeepSeek Key，避免意外调用付费 API。
 
     需要真实 Key 的集成测试应显式 ``monkeypatch.setenv("DEEPSEEK_API_KEY", real_key)``
     并打上 ``@pytest.mark.integration`` 标记后排除在 CI 之外。
     """
     monkeypatch.setenv("DEEPSEEK_API_KEY", "")
+    monkeypatch.setenv("KB_DATABASE_PATH", str(tmp_path / "knowledge.sqlite3"))
+    monkeypatch.setenv("KB_ORIGINAL_DIR", str(tmp_path / "originals"))
+    monkeypatch.setenv("KB_VECTOR_DIR", str(tmp_path / "vectors"))

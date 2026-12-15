@@ -15,6 +15,12 @@ from kb import notices
 client = TestClient(app)
 
 
+@pytest.fixture
+def live_client():
+    with TestClient(app) as started:
+        yield started
+
+
 @pytest.fixture(autouse=True)
 def isolated_notices(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """把通知文件重定向到临时目录。"""
@@ -77,8 +83,8 @@ def test_admin_notice_crud(admin_headers: dict[str, str]) -> None:
     assert client.delete(f"/api/admin/notices/{notice_id}", headers=admin_headers).status_code == 404
 
 
-def test_unknown_doc_is_rejected(admin_headers: dict[str, str]) -> None:
-    response = client.post(
+def test_unknown_doc_is_rejected(admin_headers: dict[str, str], live_client: TestClient) -> None:
+    response = live_client.post(
         "/api/admin/notices",
         headers=admin_headers,
         json={"title": "a", "content": "b", "doc_id": "no_such_doc"},
@@ -106,9 +112,9 @@ def _events(response) -> list[tuple[str, dict]]:
     return events
 
 
-def test_ask_stream_events_for_refusal() -> None:
+def test_ask_stream_events_for_refusal(live_client: TestClient) -> None:
     """知识库没有依据的问题：meta → delta → final，且 citations 为空。"""
-    with client.stream("POST", "/api/ask", json={"query": "学校游泳馆几点开门", "stream": True}) as response:
+    with live_client.stream("POST", "/api/ask", json={"query": "学校游泳馆几点开门", "stream": True}) as response:
         assert response.headers["content-type"].startswith("text/event-stream")
         events = _events(response)
     names = [name for name, _ in events]
@@ -119,9 +125,9 @@ def test_ask_stream_events_for_refusal() -> None:
     assert streamed == final["answer"]
 
 
-def test_ask_stream_matches_final_answer() -> None:
+def test_ask_stream_matches_final_answer(live_client: TestClient) -> None:
     """有依据的问题：只在全部 delta 后发送已验证的引用。"""
-    with client.stream("POST", "/api/ask", json={"query": "缓考怎么申请", "stream": True}) as response:
+    with live_client.stream("POST", "/api/ask", json={"query": "缓考怎么申请", "stream": True}) as response:
         events = _events(response)
     names = [name for name, _ in events]
     final = dict(events)["final"]

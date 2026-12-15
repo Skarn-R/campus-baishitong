@@ -14,6 +14,7 @@ router = APIRouter(tags=["检索"])
 @router.post(
     "/api/search",
     response_model=SearchResponse,
+    response_model_exclude_unset=True,
     summary="混合检索",
 )
 def search(req: SearchRequest) -> SearchResponse:
@@ -33,6 +34,8 @@ def search(req: SearchRequest) -> SearchResponse:
             page=hit["page"],
             score=hit["score"],
             source_url=hit["source_url"],
+            **{key: hit[key] for key in ("page_end", "article_number", "version_label", "effective_date")
+               if hit.get(key) is not None},
         )
         for hit in hits
     ]

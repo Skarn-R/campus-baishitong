@@ -139,6 +139,12 @@ async def _generate(
     req: AskRequest, state: dict[str, Any], deadline: float, timings: dict[str, int], monotonic_started: float,
     runtime: SmartRuntime, metrics: CallMetrics, on_retry: RetryNotice | None,
 ) -> AsyncGenerator[Event, None]:
+    live = getattr(state["service"], "live", None)
+    if callable(live) and hits:
+        valid = await runtime.run_local(deadline, live, [hit["chunk_id"] for hit in hits])
+        hits = [hit for hit in hits if hit["chunk_id"] in valid]
+        for group in groups:
+            group.hits = [hit for hit in group.hits if hit["chunk_id"] in valid]
     positions = {hit["chunk_id"]: i for i, hit in enumerate(hits, 1)}
     scopes: dict[str, tuple[AnswerSection, TaskEvidence, dict[int, str]]] = {}
     tasks: list[dict[str, object]] = []
@@ -188,6 +194,11 @@ async def _generate(
                 part, group, scope = scopes[task_id]
                 verification_started = time.monotonic()
                 problem_count = len(response.problems)
+                references = [i for i in cited_indices(text) if i in scope]
+                if callable(live) and references:
+                    valid = await runtime.run_local(deadline, live, [hits[i - 1]["chunk_id"] for i in references])
+                    scope = {index: source for index, source in scope.items()
+                             if index not in references or hits[index - 1]["chunk_id"] in valid}
                 verified_text = _verify(part, text, scope, group, response)
                 if len(response.problems) > problem_count or is_refusal(text):
                     incomplete_evidence.add(task_id)
@@ -229,6 +240,19 @@ async def _generate(
         if enhanced:
             yield "section_done", part.model_dump()
     response.generation_source = "llm" if seen else "none"
+    used = {i for part in response.sections for i in part.citation_indices}
+    if callable(live) and used:
+        ids = [hits[i - 1]["chunk_id"] for i in used]
+        # 已传输的事件无法撤回。最终响应移除在问答期间失效的分项。
+        valid = await runtime.run_local(deadline, live, ids) if deadline > time.monotonic() else set()
+        for part in response.sections:
+            if any(hits[i - 1]["chunk_id"] not in valid for i in part.citation_indices):
+                part.answer = "资料在回答期间发生变更，请重新查询。"
+                part.status = "interrupted"
+                part.citation_indices.clear()
+                part.matter_id = None
+                part.guide_available = False
+                response.result_status = "interrupted"
     _finish(response, hits)
 
 
