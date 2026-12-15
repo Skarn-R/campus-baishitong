@@ -19,7 +19,7 @@ from retrieval.cite import CitationProblem, is_refusal, verified_indices
 from retrieval.text import split_sentences
 
 INVALID_ANSWER = "这个我不能帮你处理，请换一个校园事务相关的问题。"
-CHITCHAT_ANSWER = "你好，我是校园百事通，可以问我报销、校园卡、缓考等校园事务。"
+CHITCHAT_ANSWER = "你好，我是校园百事通，可以问我办理流程、材料要求等校园事务。"
 REFUSE_ANSWER = "这个我暂时没查到相关规定。建议直接咨询相关部门，或换一个说法再问一次。"
 CLARIFY_ANSWER = "这个我暂时没查到相关规定。你指的是下面哪份材料里的具体规定？"
 """四种固定话术；评测脚本的拒答判定依赖 REFUSE_ANSWER 中的“没查到相关规定”。"""
@@ -136,12 +136,7 @@ def plan_ask(
     if route_name == "procedure" and len(subqueries) == 1:
         matter = common.find_matter(query)
         if matter:
-            extras["matter"] = {"id": matter["id"], "name": matter["name"], "office": matter["office"]}
-            extras["steps"] = matter["steps"]
-            extras["checklist"] = [
-                {"item": m["item"], "where": m["where"], "done": False}
-                for m in matter["materials"]
-            ]
+            extras["matter"] = {"id": matter["id"], "name": matter["name"]}
     if ablation == "no_retrieval":
         # 无检索直答对照组：不查知识库，直接让模型凭通用知识回答
         return route_name, [], None, extras

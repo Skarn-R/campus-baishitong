@@ -30,3 +30,25 @@ _publication(api, "/documents/a", row, "p", validation)
     assert page.dataframe[0].value.iloc[1]["当前来源"] == "冲突调整"
     assert "文档标题" in page.dataframe[0].value["属性"].tolist()
     assert any("原文发布日期 · 2020-12-01" in item.value for item in page.caption)
+
+
+def test_batch_cross_page_and_exclusion():
+    page = AppTest.from_string("""
+import streamlit as st
+from web.publication import selection
+def send(*args, **kwargs):
+    st.session_state.body = kwargs['json']
+offset = st.number_input('页码', 0, 1)
+key = str(offset)
+selection(send, {key: {'title': key}}, {'query': '', 'offset': offset}, 2)
+""").run()
+    page.button[0].click().run()
+    page.number_input[0].set_value(1).run()
+    page.button[0].click().run()
+    page.button[3].click().run()
+    assert page.session_state.body["version_ids"] == ["0", "1"]
+    page.button[1].click().run()
+    page.multiselect[0].unselect("1").run()
+    page.button[3].click().run()
+    assert page.session_state.body["excluded_ids"] == ["1"]
+    assert not page.exception

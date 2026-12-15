@@ -10,6 +10,8 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.responses import FileResponse
 
 from agent.api.common import knowledge_service
+from agent.api.models import BatchConfirmation, BatchSelection
+from agent.knowledge import publication
 from agent.api.models import DocumentEdit, JobReceipt, Publication, RechunkRequest, UploadReceipt
 from agent.api.security import require_admin
 from agent.knowledge.indexing import get_setting
@@ -174,6 +176,48 @@ def submit_job(kind: str, doc_id: str | None, payload: dict[str, Any]) -> JobRec
         raise HTTPException(404, "文档不存在") from exc
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/publication-batches/preview")
+def batch_preview(selection: BatchSelection) -> dict[str, Any]:
+    with knowledge_service().database.connection(write=True) as db:
+        try:
+            key = publication.preview(db, **selection.model_dump())
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return publication.report(db, key)
+
+
+@router.post("/publication-batches/{batch_id}/submit", status_code=202)
+def batch_submit(batch_id: str, body: BatchConfirmation) -> dict[str, Any]:
+    if not body.confirm:
+        raise HTTPException(422, "请先核对并确认批量发布")
+    service = knowledge_service()
+    with service.database.connection(write=True) as db:
+        try:
+            publication.submit(db, batch_id)
+        except KeyError as exc:
+            raise HTTPException(404, "批次不存在") from exc
+        result = publication.report(db, batch_id)
+    service.worker.wake()
+    return result
+
+
+@router.get("/publication-batches")
+def batches(limit: PageSize = 20, offset: Offset = 0) -> dict[str, Any]:
+    with knowledge_service().database.connection() as db:
+        rows = db.execute("SELECT id FROM publication_batches WHERE submitted_at IS NOT NULL "
+                          "ORDER BY submitted_at DESC, rowid DESC LIMIT ? OFFSET ?", (limit, offset))
+        return {"batches": [publication.report(db, row["id"], details=False) for row in rows]}
+
+
+@router.get("/publication-batches/{batch_id}")
+def batch_detail(batch_id: str) -> dict[str, Any]:
+    with knowledge_service().database.connection() as db:
+        try:
+            return publication.report(db, batch_id)
+        except KeyError as exc:
+            raise HTTPException(404, "批次不存在") from exc
 
 
 @router.post("/documents/{doc_id}/publish", status_code=202)

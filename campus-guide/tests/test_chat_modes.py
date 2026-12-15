@@ -23,7 +23,7 @@ CARD = {
 
 
 @pytest.fixture
-def state(monkeypatch, tmp_path):
+def state(monkeypatch, tmp_path, guide_catalog):
     service = SimpleNamespace(search=lambda *a, **kw: [CARD], verify=verify_citations)
     data = {"service": service, "router": IntentRouter(), "llm": None,
             "generator": AnswerGenerator(None, tmp_path / "default.txt"), "chunks": [CARD]}
@@ -77,6 +77,12 @@ class FakeModel:
 
     def chat(self, messages, temperature):
         self.calls.append(messages)
+        question = json.loads(messages[1]["content"])["question"]
+        if question.startswith("补办校园卡") and "和申请" not in question:
+            return json.dumps({"tasks": [{"topic": "校园卡补办", "matter_id": "campus_card",
+                                          "search_queries": ["补办校园卡"]}]})
+        if question == "我想报销":
+            return json.dumps({"tasks": [self.plan[-1]]})
         return json.dumps({"tasks": self.plan})
 
     def chat_stream(self, messages, temperature):
@@ -109,8 +115,8 @@ def smart(query=QUESTION, **extra):
 
 def test_multi_task_and_stream(model):
     body = smart().json()
-    assert body["model_calls"] == len(model.calls) == 1
-    assert body["planner_source"] == "rule"
+    assert body["model_calls"] == len(model.calls) == 2
+    assert body["planner_source"] == "llm"
     assert [part["status"] for part in body["sections"]] == ["answered", "answered", "clarify"]
     assert [c["doc_id"] for c in body["citations"]] == ["card", "exam"]
     assert body["steps"] == body["checklist"] == []
@@ -142,10 +148,10 @@ def test_wrong_item_and_partial_stream(model):
 
 def test_simple_and_clarification(model):
     model.lines = model.lines[:2]
-    assert smart("补办校园卡").json()["model_calls"] == 1
+    assert smart("补办校园卡").json()["model_calls"] == 2
     assert smart("我想报销").json()["result_status"] == "clarify"
     assert smart("补办校园卡多少钱").json()["result_status"] == "refused"
-    assert len(model.calls) == 1
+    assert len(model.calls) == 4
 
 
 def test_context_switch_and_ambiguity(model):
@@ -155,7 +161,7 @@ def test_context_switch_and_ambiguity(model):
     model.lines = ["<t1>因病申请缓考须附医院诊断证明[1]。"]
     assert smart("生病要什么证明", context=context).json()["result_status"] == "answered"
     assert json.loads(model.calls[0][1]["content"])["context"]["active_topic"] == "缓考申请"
-    assert smart("补办校园卡", context=context).json()["planner_source"] == "rule"
+    assert smart("补办校园卡", context=context).json()["planner_source"] == "llm"
     context["active_topic"] = "补办校园卡、缓考申请"
     result = smart("那个要多久", context=context).json()
     assert result["result_status"] == "clarify" and len(result["followups"]) == 2
@@ -303,3 +309,81 @@ def test_section_postfix_citations_do_not_move_to_next_sentence():
     })
     assert not issues and len(accepted) == 2
     assert "[1]" in accepted[0] and "[2]" in accepted[1]
+
+
+def test_review_stops_on_repeat(model, state):
+    calls = []
+
+    def plan(messages, temperature):
+        calls.append(messages)
+        if len(calls) == 1:
+            return '{"tasks":[{"topic":"校园卡","intent":"comparison","search_queries":["校内证件"]}]}'
+        return '{"adjustments":[{"task":1,"queries":["校园卡新规"]}]}'
+
+    model.chat = plan
+    model.lines = model.lines[:2]
+    state["service"].search = lambda q, **kw: [CARD] if q == "校园卡新规" else []
+    result = smart("校园卡补办").json()
+    assert result["retrieval_rounds"] == 2
+    assert result["model_calls"] == 4
+    assert len(calls) == 3 and result["citations"][0]["chunk_id"] == "card1"
+
+
+def test_pending_field_and_two_question_limit(model):
+    model.plan = [{"topic": "校园卡补办", "intent": "overview", "search_queries": ["校园卡补办"],
+                   "pending_field": "挂失情况", "options": ["已挂失", "未挂失"]}]
+    model.lines = model.lines[:2]
+    first = smart("我想申请补办校园卡").json()
+    assert first["sections"][0]["clarification_count"] == 1 and "已挂失" in first["followups"]
+    context = {"active_topic": "校园卡补办", "pending_field": "挂失情况", "clarification_count": 2}
+    assert not smart("直接查看完整规定", context=context).json()["followups"]
+    assert not smart("还不知道", context=context).json()["sections"][0]["clarification"]
+
+
+def test_stream_listing(model, state):
+    from test_reading import documents
+    from retrieval.expansion import Reader
+
+    rows = documents()
+    state["service"].reader = Reader(rows)
+    state["service"].search = lambda *a, **kw: [dict(rows[1], score=1.0)]
+    model.plan = [{"topic": "站点开放时间", "intent": "enumeration", "search_queries": ["站点开放时间"],
+                   "requested_fields": ["time"]}]
+    lines = list(smart("有哪些站点及开放时间", stream=True, structured=True, stream_mode="sentence").iter_lines())
+    assert lines.count("event: table_row") == 3
+    body = json.loads([line[6:] for line in lines if line.startswith("data: ")][-1])
+    assert len(body["citations"]) == 4
+    assert "甲站" in body["answer"] and "校车" not in body["answer"]
+    assert body["sections"][0]["items"][1]["hours"].endswith("8:00-9:00")
+
+
+def test_model_never_receives_attachment_path(model, state):
+    state["service"].search = lambda *args, **kwargs: [
+        dict(CARD, text="path: data/attachments/private.docx\n" + CARD["text"])]
+    model.lines = model.lines[:2]
+    assert smart("补办校园卡").json()["citations"]
+    assert "private.docx" not in str(model.calls)
+
+
+def test_return_to_earlier_topic(guide_catalog):
+    from agent.conversation import resolve_context
+
+    context = {"active_topic": "缓考申请", "active_matter_id": "exam_deferment", "clarification_count": 2,
+               "recent_turns": [{"topic": "校园卡补办", "query": "已挂失"},
+                                {"topic": "缓考申请", "query": "如何缓考"}]}
+    restored = resolve_context("刚才的校园卡补办要什么材料", context, sop_engine())
+    assert restored["active_topic"] == "校园卡补办"
+    assert not restored.get("clarification_count")
+
+
+def test_overview_uses_evidence_options(model, state):
+    from test_relations import RULES
+
+    model.plan = [{"topic": "免修", "intent": "overview", "pending_field": "资格条件",
+                   "search_queries": ["免修"]}]
+    state["service"].search = lambda *args, **kwargs: [
+        dict(CARD, doc_title="免修通知", text="免修适用于研究生。\n" + RULES)]
+    model.lines = ["<t1>免修适用于研究生[1]。"]
+    result = smart("我想申请免修").json()
+    assert "托福" in result["followups"]
+    assert "资格条件是什么" not in result["answer"]

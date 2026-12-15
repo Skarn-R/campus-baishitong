@@ -2,47 +2,31 @@
 """办事向导接口：事项列表、开始、逐步提交、取消。"""
 from __future__ import annotations
 
-import uuid
-from typing import Any
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
 
-from agent.api.common import sop_engine
-from agent.api.models import (
-    MatterListResponse,
-    SOPResponse,
-    SOPStartRequest,
-    SOPStepRequest,
-)
+from agent.api.common import knowledge_service, sop_engine
+from agent.api.models import GuideAsk, GuideGenerate, MatterListResponse, SOPResponse, SOPStartRequest, SOPStepRequest
+from agent.api.routers.ask import AskStreamingResponse, _stream_events, _streams, check_ask_rate
 from agent.session import SessionState, session_store
+from agent.sop.repository import MatterRepository
 
 router = APIRouter(tags=["办事向导"])
 
 
-def _response(
-    session_id: str,
-    state: SessionState,
-    turn: dict[str, Any],
-    status: str = "active",
-    message: str = "",
-) -> SOPResponse:
-    """把状态机的回合结果组装成接口响应。"""
+def _response(state: SessionState) -> SOPResponse:
+    step = state.current
+    matter = state.matter
     return SOPResponse(
-        session_id=session_id,
-        matter_id=turn["matter_id"],
-        matter_name=turn["matter_name"],
-        ask=turn["ask"],
-        current_slot=turn["current_slot"],
-        missing_slots=turn["missing_slots"],
-        checklist=turn["checklist"],
-        steps=turn["steps"],
-        office=turn["office"],
-        deadline=turn["deadline"],
-        done=turn["done"],
-        status=status,
-        slots=dict(state["slots"]),
-        draft_notice=turn["draft_notice"],
-        message=message,
+        session_id=state.session_id, session_token=state.token, revision=state.revision,
+        matter_id=matter.id, matter_name=matter.name, labels={s.id: s.label for s in matter.steps},
+        current_slot=step.id if step else None, current_step=step.model_dump() if step else None,
+        missing_slots=[s.id for s in matter.steps if s.id not in state.answers],
+        ask=step.question if step else None, slots=dict(state.answers), generation_id=state.generation_id,
+        done=state.status == "completed", status=state.status,
     )
 
 
@@ -56,82 +40,100 @@ def list_matters() -> MatterListResponse:
             "name": matter["name"],
             "description": matter["description"],
             "aliases": matter["aliases"],
-            "draft_notice": matter["draft_notice"],
-            "source_title": matter["source_title"],
+            "step_count": len(matter["steps"]),
+            "draft_notice": "",
+            "source_title": "",
         })
     return MatterListResponse(matters=matters)
 
 
 @router.post("/api/sop/start", response_model=SOPResponse, summary="开始办事向导")
 def sop_start(req: SOPStartRequest) -> SOPResponse:
-    """创建会话并返回第一个槽位问题。"""
-    session_id = req.session_id or f"s_{uuid.uuid4().hex[:12]}"
     try:
-        matter = sop_engine().get(req.matter_id)
-        turn = sop_engine().start(req.matter_id)
+        with session_store.lock:
+            matter = MatterRepository(knowledge_service().database).get(req.matter_id)
+            if matter.status != "published":
+                raise KeyError(matter.id)
+            return _response(session_store.start(matter))
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail="事项不存在") from exc
-    state: SessionState = {
-        "session_id": session_id,
-        "route": "procedure",
-        "matter_id": matter["id"],
-        "slots": {},
-        "history": [],
-        "current_slot": turn["current_slot"],
-        "status": "active",
-    }
-    session_store.save(session_id, state)
-    return _response(session_id, state, turn)
+        raise HTTPException(404, "事项不存在或已下架") from exc
 
 
-@router.post("/api/sop/{session_id}/step", response_model=SOPResponse, summary="提交向导槽位")
-def sop_step(session_id: str, req: SOPStepRequest) -> SOPResponse:
-    """提交当前问题的回答；支持“上一步”“重来”“取消/换话题”。"""
+@router.post("/api/sop/{session_id}/step")
+def sop_step(session_id: str, req: SOPStepRequest, x_guide_token: str = Header("")) -> SOPResponse:
     if req.session_id != session_id:
-        raise HTTPException(status_code=400, detail="路径和请求体 session_id 不一致")
-    state = session_store.get(session_id)
-    if not state or state.get("status") != "active":
-        raise HTTPException(status_code=404, detail="向导会话不存在或已结束")
-    command = req.value.strip()
-    if command in {"取消", "退出", "不办了"}:
-        matter = sop_engine().get(state["matter_id"] or "")
-        session_store.delete(session_id)
-        turn = sop_engine().start(matter["id"])
-        return _response(session_id, {**state, "status": "cancelled"}, turn, status="cancelled", message="向导已取消")
-    if command in {"重来", "重新开始"}:
-        turn = sop_engine().start(state["matter_id"] or "")
-        state["slots"] = {}
-        state["history"] = []
-        state["current_slot"] = turn["current_slot"]
-        session_store.save(session_id, state)
-        return _response(session_id, state, turn, message="已清空此前回答，从头开始。")
-    if command in {"换话题", "回到对话"}:
-        matter = sop_engine().get(state["matter_id"] or "")
-        session_store.delete(session_id)
-        turn = sop_engine().start(matter["id"])
-        return _response(session_id, {**state, "status": "cancelled"}, turn, status="cancelled", message="已退出向导，可以在对话页继续提问。")
+        raise HTTPException(400, "路径和请求体会话标识不一致")
     try:
-        if command in {"上一步", "返回上一步"}:
-            turn = sop_engine().back(state)
-        else:
-            if not state.get("current_slot"):
-                raise ValueError("该向导已经完成")
-            turn = sop_engine().step(state, state["current_slot"], req.value)
-    except (KeyError, ValueError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if turn["done"]:
-        state["status"] = "completed"
-    session_store.save(session_id, state)
-    return _response(session_id, state, turn, status=state["status"])
+        with session_store.access(session_id, x_guide_token) as state:
+            if req.revision != state.revision:
+                raise HTTPException(409, "步骤已更新，请刷新")
+            if req.action == "cancel":
+                session_store.delete(session_id)
+            else:
+                state.advance(req.action, req.value, req.step_id)
+            return _response(state)
+    except KeyError as exc:
+        raise HTTPException(404, "会话已结束或已过期") from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
-@router.post("/api/sop/{session_id}/cancel", response_model=SOPResponse, summary="取消办事向导")
-def sop_cancel(session_id: str) -> SOPResponse:
-    """结束并删除向导会话。"""
-    state = session_store.get(session_id)
-    if not state:
-        raise HTTPException(status_code=404, detail="向导会话不存在")
-    matter = sop_engine().get(state["matter_id"] or "")
-    session_store.delete(session_id)
-    turn = sop_engine().start(matter["id"])
-    return _response(session_id, {**state, "status": "cancelled"}, turn, status="cancelled", message="向导已取消")
+@router.get("/api/sop/{session_id}")
+def current(session_id: str, x_guide_token: str = Header("")) -> SOPResponse:
+    try:
+        with session_store.access(session_id, x_guide_token, touch=False) as state:
+            return _response(state)
+    except KeyError as exc:
+        raise HTTPException(404, "会话已结束或已过期") from exc
+
+
+async def _guide_stream(request: Request, state: SessionState, query: GuideAsk) -> AsyncGenerator[str, None]:
+    loop = asyncio.get_running_loop()
+    with _streams(request).track() as control:
+        with session_store.lock:
+            if state.status == "cancelled":
+                return
+            state.cancel_stream = lambda: loop.call_soon_threadsafe(control.cancelled.set)
+        try:
+            async with aclosing(_stream_events(query, request, control)) as events:
+                async for event in events:
+                    if state.status == "cancelled":
+                        return
+                    yield event
+        finally:
+            with session_store.lock:
+                state.cancel_stream = None
+                if state.status == "generating":
+                    result = control.result_status or "interrupted"
+                    state.status = result if result in ("interrupted", "unavailable") else "completed"
+
+
+@router.post("/api/sop/{session_id}/generate")
+async def generate(session_id: str, body: GuideGenerate, request: Request,
+                   x_guide_token: str = Header("")) -> AskStreamingResponse:
+    try:
+        with session_store.access(session_id, x_guide_token) as state:
+            if state.status != "ready" or state.generation_id != body.generation_id:
+                raise HTTPException(409, "已提交或尚未完成填写，请勿重复生成")
+            check_ask_rate(request.client.host if request.client else "unknown")
+            matter = state.matter
+            query = GuideAsk(query=matter.name, profile="smart", stream_mode="sentence", stream=True,
+                             progress=True, goal=matter.question_goal, keywords=matter.search_keywords,
+                             conditions={s.label: state.answers[s.id] for s in matter.steps if state.answers[s.id]})
+            state.status = "generating"
+    except KeyError as exc:
+        raise HTTPException(404, "会话已结束或已过期") from exc
+    return AskStreamingResponse(_guide_stream(request, state, query), media_type="text/event-stream",
+                                headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+@router.post("/api/sop/{session_id}/cancel")
+def sop_cancel(session_id: str, x_guide_token: str = Header("")) -> SOPResponse:
+    try:
+        with session_store.access(session_id, x_guide_token) as state:
+            session_store.delete(session_id)
+            return _response(state)
+    except KeyError as exc:
+        raise HTTPException(404, "会话已结束或已过期") from exc

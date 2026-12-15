@@ -10,6 +10,7 @@ from datetime import date
 from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from agent.sop.models import MatterConfig
 
 
 CampusSection = Literal["quick", "life"]
@@ -171,15 +172,35 @@ class RecentTurn(BaseModel):
 class ConversationContext(BaseModel):
     active_topic: str = Field(default="", max_length=320)
     active_matter_id: str | None = Field(default=None, max_length=64)
+    clarification_count: int = Field(default=0, ge=0, le=2)
     pending_field: str | None = Field(default=None, max_length=60)
     recent_turns: list[RecentTurn] = Field(default_factory=list, max_length=6)
 
 
+class EvidenceRow(BaseModel):
+    name: str
+    hours: str | None = None
+    location: str | None = None
+    citation: int
+
+    def as_text(self) -> str:
+        values = [v or "未列明" for v in (self.name, self.hours, self.location) if v is not None]
+        return " · ".join(values) + f"[{self.citation}]"
+
+
 class AnswerSection(BaseModel):
+    answer_type: str = "text"
+    summary: str = ""
+    items: list[EvidenceRow] = Field(default_factory=list)
     task_id: str
     topic: str
     status: Literal["answered", "partial", "refused", "clarify", "conflict", "interrupted"]
     answer: str
+    pending_field: str | None = None
+    clarification_count: int = 0
+    clarification: str = ""
+    conditions: list[str] = Field(default_factory=list)
+    time_notice: str = ""
     citation_indices: list[int] = Field(default_factory=list)
     matter_id: str | None = None
     guide_available: bool = False
@@ -192,6 +213,7 @@ class AskRequest(BaseModel):
     profile: Literal["smart", "legacy"] = "legacy"
     context: ConversationContext | None = None
     progress: bool = False
+    structured: bool = False
     stream_mode: Literal["section", "sentence"] = "section"
     query: str = Field(max_length=500)
     session_id: str | None = None
@@ -211,6 +233,17 @@ class AskRequest(BaseModel):
         if self.profile == "smart" and self.ablation:
             raise ValueError("智能问答与旧版消融评测不能同时使用")
         return self
+
+
+class GuideAsk(AskRequest):
+    """只由后端根据向导会话生成。"""
+    goal: str
+    keywords: list[str]
+    conditions: dict[str, str]
+
+
+class GuideGenerate(BaseModel):
+    generation_id: str
 
 
 class AskCancelRequest(BaseModel):
@@ -240,6 +273,7 @@ class AskResponse(BaseModel):
     result_status: Literal["answered", "partial", "clarify", "refused", "unavailable", "interrupted"] | None = None
     planner_source: Literal["rule", "llm", "none"] = "none"
     sections: list[AnswerSection] = Field(default_factory=list)
+    retrieval_rounds: int = 0
     model_calls: int = 0
     model_attempts: int | None = None
     ablation: str | None = None
@@ -413,6 +447,42 @@ class MatterListResponse(BaseModel):
     matters: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class BatchFilters(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: str | None = None
+    query: str = Field(default="", max_length=300)
+
+
+class BatchSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["selected", "filtered"]
+    request_id: CampusId
+    version_ids: list[CampusId] = Field(default_factory=list)
+    excluded_ids: list[CampusId] = Field(default_factory=list)
+    filters: BatchFilters | None = None
+
+    @model_validator(mode="after")
+    def check_mode(self) -> Self:
+        if self.mode == "selected":
+            if not self.version_ids or self.filters or self.excluded_ids:
+                raise ValueError("请选择文档，手动选择不可混用筛选模式")
+        elif self.filters is None or self.version_ids:
+            raise ValueError("请指定筛选范围")
+        return self
+
+
+class BatchConfirmation(BaseModel):
+    confirm: StrictBool
+
+
+class MatterRevision(BaseModel):
+    revision: int = Field(ge=1)
+
+
+class MatterUpdate(MatterRevision):
+    config: MatterConfig
+
+
 class SOPStartRequest(BaseModel):
     """开始办事向导请求。"""
 
@@ -424,7 +494,10 @@ class SOPStepRequest(BaseModel):
     """提交槽位回答请求。"""
 
     session_id: str
-    value: str
+    value: str | list[str] = ""
+    step_id: str | None = None
+    action: Literal["answer", "back", "restart", "cancel", "regenerate"] = "answer"
+    revision: int = Field(ge=0)
 
 
 class SOPResponse(BaseModel):
@@ -433,6 +506,11 @@ class SOPResponse(BaseModel):
     session_id: str
     matter_id: str
     matter_name: str
+    session_token: str | None = None
+    current_step: dict[str, Any] | None = None
+    labels: dict[str, str] = Field(default_factory=dict)
+    revision: int = 0
+    generation_id: str | None = None
     ask: str | None = None
     current_slot: str | None = None
     missing_slots: list[str] = Field(default_factory=list)
@@ -443,7 +521,7 @@ class SOPResponse(BaseModel):
     done: bool = False
     status: str = "active"
     slots: dict[str, str] = Field(default_factory=dict)
-    draft_notice: str
+    draft_notice: str = ""
     message: str = ""
 
 

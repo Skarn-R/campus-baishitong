@@ -182,7 +182,6 @@ div[data-testid^="stChatMessageAvatar"]{display:none!important;}
 .cg-admin-title{font:650 32px "Noto Serif SC",serif;color:var(--cg-ink);}
 .cg-admin-desc{font-size:13px;color:var(--cg-soft);margin-top:5px;}
 .cg-admin-kicker{font-size:10px;color:var(--cg-red);letter-spacing:.14em;text-transform:uppercase;margin-bottom:5px;}
-.cg-hero-art svg{width:100%;height:auto;display:block;filter:drop-shadow(0 8px 18px rgba(46,90,67,.12)) sepia(.06) saturate(.96);}
 .stApp .st-key-suggest button{justify-content:flex-start;text-align:left;font-weight:500;color:var(--cg-ink);min-height:46px;}
 .stApp .st-key-suggest button>div{justify-content:flex-start;text-align:left;}
 section[data-testid="stSidebar"] .stButton>button>div{justify-content:flex-start;text-align:left;}
@@ -294,7 +293,6 @@ section[data-testid="stSidebar"] .stButton>button p{text-align:left;margin:0;}
 }
 .stApp:not(:has(.st-key-mobile-nav)) [data-testid="stJson"] .react-json-view{background-color:rgba(244,250,253,.95)!important;border-radius:5px;}
 .stApp:not(:has(.st-key-mobile-nav)) [data-testid="stCode"] pre{background:rgba(240,248,252,.96)!important;border-radius:5px;}
-.stApp:not(:has(.st-key-mobile-nav)) .cg-hero-art svg{filter:drop-shadow(0 8px 18px rgba(31,96,125,.14)) saturate(.94) hue-rotate(-6deg);}
 @media(max-width:900px){
  .stApp{background-size:auto,auto,auto,100vw auto,auto;background-position:center top,center bottom,center,center bottom,center;}
  .stApp:not(:has(.st-key-mobile-nav)){background-size:auto,auto,auto,100vw auto,auto;background-position:center top,center bottom,center,center bottom,center;}

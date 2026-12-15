@@ -86,6 +86,7 @@ class CallMetrics:
     """记录物理请求次数，跨规划和生成共享同一轮统计。"""
 
     attempts: int = 0
+    retries: int = 0
 
 
 RetryNotice = Callable[[int, float], Awaitable[None]]
@@ -112,6 +113,7 @@ async def guarded_async_request(
                 remaining(deadline)
                 attempts += 1
                 metrics.attempts += 1
+                metrics.retries += int(attempts > 1)
                 async with aclosing(request(deadline)) as pieces:
                     async for piece in pieces:
                         if not piece.strip():
@@ -131,7 +133,7 @@ async def guarded_async_request(
                         raise
                     limited += int(status == 429)
                     retry_after = _retry_after(exc.response.headers.get("Retry-After", ""))
-                if first is not None or attempts > config.llm_max_retries():
+                if first is not None or metrics.retries >= config.llm_max_retries():
                     raise
                 delay = max(config.llm_retry_backoff() * 2 ** (attempts - 1), retry_after)
                 if delay >= remaining(deadline):

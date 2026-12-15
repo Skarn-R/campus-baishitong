@@ -12,18 +12,22 @@ import config
 from agent.llm import ChatMessage, LLMClient
 from agent.sop.engine import SOPEngine
 
-FieldName = Literal["amount", "time", "materials", "location", "approval", "procedure", "other"]
+FieldName = Literal["amount", "time", "materials", "location", "approval", "procedure", "eligibility", "items", "other"]
 Query = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 PROMPT = (Path(__file__).resolve().parents[1] / "prompts/planner.txt").read_text(encoding="utf-8")
-BROAD_REIMBURSEMENT = "你想咨询差旅费报销，还是其他费用报销？"
-OTHER_EXPENSE = re.compile("医疗|医药|采购|其他费用")
 
 
 class QueryTask(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     topic: str = Field(min_length=1, max_length=60)
     search_queries: list[Query] = Field(min_length=1, max_length=4)
-    requested_fields: list[FieldName] = Field(default_factory=list, max_length=7)
+    requested_fields: list[FieldName] = Field(default_factory=list, max_length=9)
+    intent: Literal["fact", "overview", "eligibility", "procedure", "enumeration",
+                    "comparison", "temporal", "summary", "recommendation"] = "fact"
+    user_facts: list[Query] = Field(default_factory=list, max_length=8)
+    pending_field: Query | None = None
+    options: list[Query] = Field(default_factory=list, max_length=5)
+    reading: Literal["hits", "neighbors", "section", "siblings", "document"] = "hits"
     matter_id: str | None = None
     need_clarification: bool = False
 
@@ -46,24 +50,15 @@ def requested_fields(query: str) -> list[FieldName]:
     return [field for field, pattern in patterns.items() if re.search(pattern, query)]
 
 
-def broad_reimbursement(query: str) -> bool:
-    return bool(re.search("报销|报账", query)) and not re.search(
-        "出差|差旅|住宿|交通|机票|火车|医疗|医药|采购|其他费用|发票|票据|窗口", query
-    ) and not requested_fields(query)
-
-
-def reimbursement_clause(query: str) -> str:
-    """仅在能定位到唯一报销分句时纠正规划，防止把其他事项的字段套给报销。"""
-    clauses = re.split(r"[，,。！？!?；;]|并且|以及|同时|另外", query)
-    matches = [part for part in clauses if re.search("报销|报账", part)]
-    return matches[0] if len(matches) == 1 else ""
+def vague_request(query: str) -> bool:
+    """只给出简短意图而未说明对象或具体环节时，先澄清。"""
+    return bool(re.fullmatch(r"(?:我想要?|我要|咨询|想咨询).{1,2}(?:方面的问题)?[。？]?", query.strip())) and not requested_fields(query)
 
 
 def with_search_terms(task: QueryTask, engine: SOPEngine) -> QueryTask:
     """保留第一条原始表达，余下预算优先给办事字段的短检索词。"""
     if task.matter_id and not task.need_clarification:
-        terms = engine.get(task.matter_id)["search_terms"]
-        hints = [terms[field] for field in task.requested_fields if field in terms]
+        hints = engine.get(task.matter_id)["search_keywords"]
         queries = [task.search_queries[0], *hints, *task.search_queries[1:]]
         task.search_queries = list(dict.fromkeys(queries))[:config.smart_max_queries()]
     return task
@@ -71,11 +66,9 @@ def with_search_terms(task: QueryTask, engine: SOPEngine) -> QueryTask:
 
 def local_task(query: str, engine: SOPEngine) -> QueryTask:
     """简单查询保留原句，超过短检索词上限的输入交给规划器。"""
-    matter = None if OTHER_EXPENSE.search(query) else engine.find(query)
-    clarify = broad_reimbursement(query)
+    matter = engine.find(query)
+    clarify = not matter and vague_request(query)
     topic = matter["name"] if matter else query[:60]
-    if clarify:
-        topic = "报销咨询"
     task = QueryTask(
         topic=topic, search_queries=[query[:100]], requested_fields=requested_fields(query),
         matter_id=matter["id"] if matter and not clarify else None, need_clarification=clarify,
@@ -99,8 +92,8 @@ def explicit_tasks(query: str, engine: SOPEngine) -> list[QueryTask]:
     for part in parts:
         task = local_task(part, engine)
         matches = engine.matches(part)
-        identity = task.matter_id or ("报销咨询" if task.need_clarification else None)
-        if len(matches) != 1 or not identity or identity in identities:
+        identity = task.matter_id or (part if task.need_clarification else None)
+        if len(matches) > 1 or not identity or identity in identities:
             return []
         tasks.append(task)
         identities.add(identity)
@@ -128,6 +121,8 @@ def parse_plan(raw: str, query: str, engine: SOPEngine, context: dict) -> QueryP
         plan.overflow = True
         return plan
     mentioned = engine.matches(query)
+    if not context and len(plan.tasks) > 1 and not needs_planning(query, engine) and not mentioned:
+        raise ValueError("规划包含无关事项")
     if len(plan.tasks) < len(mentioned) or len({t.topic for t in plan.tasks}) != len(plan.tasks):
         raise ValueError("规划遗漏或重复事项")
     if any(task.matter_id and task.matter_id not in catalog for task in plan.tasks):
@@ -136,20 +131,30 @@ def parse_plan(raw: str, query: str, engine: SOPEngine, context: dict) -> QueryP
     if len(mentioned) == 1 and not context and not needs_planning(query, engine):
         if any(task.matter_id and task.matter_id != mentioned[0]["id"] for task in plan.tasks):
             raise ValueError("规划包含无关事项")
-    clause = reimbursement_clause(query)
+    clauses = [s for s in re.split(r"[，,。！？!?；;]+|以及|并且|另外", query) if s]
     for index, task in enumerate(plan.tasks):
+        # 模型只可标记用户亲自说过的条件，不得把推测当作输入。
+        history = [turn["query"] for turn in context.get("recent_turns", [])]
+        task.user_facts = [v for v in task.user_facts if any(v in q for q in [query, *history])]
         task.search_queries = list(dict.fromkeys(task.search_queries))[:config.smart_max_queries()]
         if len(plan.tasks) == 1:
+            if re.search(r"有哪些|列出全部|列全", query) and task.intent == "fact":
+                task.intent = "enumeration"
+            if task.intent == "overview" and task.pending_field:
+                task.need_clarification = False
             task.requested_fields = list(dict.fromkeys(task.requested_fields + requested_fields(query)))
-        if clause and re.search("报销|报账", task.topic) and not context:
-            if OTHER_EXPENSE.search(clause):
+        if not context and len(clauses) == len(plan.tasks):
+            clause = clauses[index].strip()
+            if task.matter_id and not any(m["id"] == task.matter_id for m in engine.matches(clause)):
                 plan.tasks[index] = local_task(clause, engine)
                 continue
-            if broad_reimbursement(clause) and not re.search("出差|差旅", query):
-                task.topic = "报销咨询"
+            if not engine.matches(clause) and vague_request(clause):
                 task.need_clarification = True
-            elif task.need_clarification and "窗口" in clause and "location" in requested_fields(clause):
+            elif task.need_clarification and not task.pending_field and requested_fields(clause):
                 plan.tasks[index] = local_task(clause, engine)
+                phrase = re.split(r"在哪|在哪里|是什么|需要|多久", clause)[0]
+                if phrase and phrase != clause:
+                    plan.tasks[index].search_queries.append(phrase[:100])
                 continue
         if task.need_clarification:
             task.matter_id = None

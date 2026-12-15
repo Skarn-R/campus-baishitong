@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import streamlit as st
+
+from web import publication
 
 BASE = "/api/admin/kb"
 STATES = {
@@ -269,6 +272,7 @@ def render_documents(api: Request, file_request: Callable[[str], tuple[str, byte
     if data:
         st.caption(f"共 {data['total']} 份文档")
         rows = {row["id"]: row for row in data["documents"]}
+        publication.selection(partial(request, api), rows, filters, data["total"])
         if rows:
             st.dataframe([{
                 "文档": item["title"] or item["original_name"], "发布部门": item["department"] or "待补充",
@@ -300,6 +304,7 @@ def render_documents(api: Request, file_request: Callable[[str], tuple[str, byte
 
 def render_tasks(api: Request) -> None:
     st.button("刷新任务", key="knowledge_tasks_refresh")
+    publication.history(partial(request, api))
     page = st.number_input("任务页码", min_value=1, step=1)
     result = request(api, "GET", "/tasks", params={"limit": 30, "offset": (page - 1) * 30})
     if result is None:

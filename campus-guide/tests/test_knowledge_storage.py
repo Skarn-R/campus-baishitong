@@ -96,6 +96,11 @@ def test_database_upgrade_preserves_historical_preview(tmp_path: Path) -> None:
     database.initialize()
     with database.connection(write=True) as db:
         # 恢复到 005 的实际结构，再执行后续迁移。
+        db.execute("DROP TABLE guide_matters")
+        db.execute("DROP TABLE publication_batch_items")
+        db.execute("DROP TABLE publication_batches")
+        for name in ("batch_versions", "batch_titles", "version_tasks"):
+            db.execute(f"DROP INDEX {name}")
         db.execute("DROP TABLE metadata_extractions")
         db.execute("ALTER TABLE document_versions DROP COLUMN metadata_sources")
         db.execute("ALTER TABLE processing_revisions ADD COLUMN legacy_text TEXT")

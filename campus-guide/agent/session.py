@@ -1,50 +1,111 @@
-# -*- coding: utf-8 -*-
-"""内存会话存储：适用于当前单进程演示。"""
+"""单进程向导会话。锁只覆盖状态转换，不跨网络请求持有。"""
 from __future__ import annotations
 
+import asyncio
+import secrets
 import threading
-from typing import TypedDict
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from uuid import uuid4
+
+from agent.sop.models import GuideStep, Matter
+
+SESSION_TTL = 30 * 60
 
 
-class SessionState(TypedDict):
-    """一次会话的办事向导状态快照。"""
+@dataclass
+class SessionState:
+    matter: Matter
+    session_id: str = field(default_factory=lambda: uuid4().hex)
+    token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
+    answers: dict[str, str] = field(default_factory=dict)
+    revision: int = 0
+    status: str = "active"
+    updated: float = field(default_factory=time.monotonic)
+    generation_id: str | None = None
+    cancel_stream: Callable[[], None] | None = None
 
-    session_id: str
-    route: str
-    matter_id: str | None
-    slots: dict[str, str]
-    history: list[dict[str, str]]
-    current_slot: str | None
-    status: str
+    @property
+    def current(self) -> GuideStep | None:
+        return next((step for step in self.matter.steps if step.id not in self.answers), None)
+
+    def advance(self, action: str, value: str | list[str], step_id: str | None) -> None:
+        if self.status == "generating":
+            raise RuntimeError("请先停止生成")
+        if action == "regenerate":
+            if self.current:
+                raise RuntimeError("请先完成信息收集")
+        elif action == "restart":
+            self.answers.clear()
+        elif action == "back":
+            if self.answers:
+                self.answers.popitem()
+        else:
+            step = self.current
+            if not step or step_id != step.id:
+                raise RuntimeError("当前问题已改变，请刷新")
+            self.answers[step.id] = step.answer(value)
+        self.revision += 1
+        self.status = "active" if self.current else "ready"
+        self.generation_id = None if self.current else uuid4().hex
+
+    def close(self) -> None:
+        if self.cancel_stream:
+            self.cancel_stream()
+            self.cancel_stream = None
+        self.status = "cancelled"
+        self.answers.clear()
 
 
 class InMemorySessionStore:
-    """线程安全的进程内会话状态存储。"""
-
     def __init__(self) -> None:
         self._states: dict[str, SessionState] = {}
-        self._lock = threading.RLock()
+        self.lock = threading.RLock()
 
-    def get(self, session_id: str) -> SessionState | None:
-        with self._lock:
-            state = self._states.get(session_id)
-            return _copy_state(state) if state else None
+    def start(self, matter: Matter) -> SessionState:
+        with self.lock:
+            self.expire()
+            state = SessionState(matter)
+            self._states[state.session_id] = state
+            return state
 
-    def save(self, session_id: str, state: SessionState) -> None:
-        with self._lock:
-            self._states[session_id] = _copy_state(state)
+    @contextmanager
+    def access(self, key: str, token: str, *, touch: bool = True) -> Iterator[SessionState]:
+        with self.lock:
+            state = self._states.get(key)
+            if not state or not secrets.compare_digest(state.token.encode(), token.encode()):
+                raise KeyError(key)
+            if time.monotonic() - state.updated >= SESSION_TTL:
+                self.delete(key)
+                raise KeyError(key)
+            if touch:
+                state.updated = time.monotonic()
+            yield state
 
-    def delete(self, session_id: str) -> None:
-        with self._lock:
-            self._states.pop(session_id, None)
+    def delete(self, key: str) -> None:
+        with self.lock:
+            if state := self._states.pop(key, None):
+                state.close()
 
+    def remove_matter(self, matter_id: str) -> None:
+        with self.lock:
+            for key, state in list(self._states.items()):
+                if state.matter.id == matter_id:
+                    self.delete(key)
 
-def _copy_state(state: SessionState) -> SessionState:
-    return {
-        **state,
-        "slots": dict(state["slots"]),
-        "history": [dict(item) for item in state["history"]],
-    }
+    def expire(self, *, all_sessions: bool = False) -> None:
+        with self.lock:
+            now = time.monotonic()
+            for key, state in list(self._states.items()):
+                if all_sessions or now - state.updated >= SESSION_TTL:
+                    self.delete(key)
+
+    async def cleanup(self) -> None:
+        while True:
+            await asyncio.sleep(60)
+            self.expire()
 
 
 session_store = InMemorySessionStore()

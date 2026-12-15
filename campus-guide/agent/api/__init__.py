@@ -5,6 +5,7 @@
     - `routers/search.py`   检索        POST /api/search
     - `routers/ask.py`      问答        POST /api/ask（含 SSE）
     - `routers/sop.py`      办事向导    /api/matters、/api/sop/*
+    - `routers/sop_admin.py` 事项管理   /api/admin/sop/*
     - `routers/tools.py`    工具        GET /api/tools/{name}
     - `routers/kb.py`       公开文档与引用  /api/docs、/api/citations/*
     - `routers/kb_admin.py` 知识库管理  /api/admin/kb/*
@@ -37,8 +38,10 @@ import config
 from agent.api.common import API_VERSION, bind_knowledge, close_llm_clients, get_state, log_event
 from agent.api.routers import ask, auth, campus, eval as eval_router, kb, kb_admin, logs, notices, ops, search, sop, tools
 from agent.api.smart_runtime import SmartRuntime
+from agent.api.routers import sop_admin
 from agent.knowledge.service import KnowledgeService
 from kb.database import KnowledgeDatabase
+from agent.session import session_store
 
 # 日志管理接口自身的访问不写日志，避免“删日志的日志”反复重建文件。
 _LOG_SKIP_PREFIXES = ("/api/admin/logs",)
@@ -53,12 +56,16 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         runtime = SmartRuntime()
         _app.state.smart_runtime = runtime
         bind_knowledge(knowledge)
+        cleanup = asyncio.create_task(session_store.cleanup())
         try:
             await asyncio.to_thread(knowledge.prepare_startup)
             await asyncio.to_thread(knowledge.worker.start)
             await asyncio.to_thread(get_state)
             yield
         finally:
+            cleanup.cancel()
+            await asyncio.gather(cleanup, return_exceptions=True)
+            session_store.expire(all_sessions=True)
             await runtime.close()
             await asyncio.to_thread(knowledge.close)
             del _app.state.smart_runtime
@@ -112,6 +119,7 @@ for _router in (
     search.router,
     ask.router,
     sop.router,
+    sop_admin.router,
     tools.router,
     kb.router,
     kb_admin.router,

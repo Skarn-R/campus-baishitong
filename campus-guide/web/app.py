@@ -19,8 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from theme import THEME_CSS  # noqa: E402
-from guide import render_matter_grid  # noqa: E402
-from chat import MODES, chat_context, render_mode_selector, render_search_results, render_sections  # noqa: E402
+from guide import monitor_guide, render_guide, stop_guide_stream  # noqa: E402
+from chat import MODES, chat_context, render_listing, render_mode_selector, render_search_results, render_sections  # noqa: E402
 from chat_stream import ChatStream  # noqa: E402
 from campus import render_campus, render_campus_admin  # noqa: E402
 import config  # noqa: E402
@@ -29,43 +29,10 @@ API_BASE_URL = config.api_base_url()
 SESSION_EXPIRED = "登录已过期，请重新登录。"
 CAMPUS_PAGES = {"校园速查": "quick", "校园生活": "life"}
 PAGES = ("对话", "办事向导", *CAMPUS_PAGES, "管理后台")
-ADMIN_PAGES = ("概览", "知识库管理", "通知管理", "校园内容管理", "入库任务", "评测看板", "日志管理")
-SUGGESTIONS = (
-    ("差旅报销", "报销时限", "出差回校后多久内需要提交报销？"),
-    ("校园卡补办", "挂失与补办", "校园卡丢失后怎么补办？"),
-    ("缓考申请", "申请材料", "申请缓考需要准备哪些材料？"),
-)
+ADMIN_PAGES = ("概览", "知识库管理", "办事向导管理", "通知管理", "校园内容管理", "入库任务", "评测看板", "日志管理")
 NOTICE_CATEGORIES = ["教务", "后勤", "财务", "学工", "其他"]
 
 CSS = THEME_CSS
-
-CAMPUS_ILLUSTRATION = """<div class="cg-hero-art" role="img" aria-label="校园建筑与绿荫插画">
-<svg viewBox="0 0 560 250" xmlns="http://www.w3.org/2000/svg">
-  <rect width="560" height="250" rx="10" fill="#E3EEE6"/>
-  <circle cx="432" cy="54" r="25" fill="#EFD4A2"/>
-  <path d="M0 176 Q100 139 205 178 T410 167 T560 176 V250 H0Z" fill="#C7DCC5"/>
-  <path d="M0 204 Q150 165 285 204 T560 194 V250 H0Z" fill="#96BBA0"/>
-  <path d="M214 250 L271 168 H306 L360 250Z" fill="#F8F4EA"/>
-  <g fill="#FCFAF4" stroke="#B5C9B7" stroke-width="2">
-    <path d="M70 127h112v64H70zM58 126l68-34 69 34z"/>
-    <path d="M344 114h117v70H344zM332 113l70-37 71 37z"/>
-    <path d="M204 113h112v73H204zM192 112l68-39 68 39z"/>
-  </g>
-  <g fill="#5B8D71">
-    <path d="M93 147h16v23H93zM139 147h16v23h-16zM366 135h19v24h-19zM422 135h19v24h-19z"/>
-    <path d="M228 134h15v20h-15zM278 134h15v20h-15z"/>
-  </g>
-  <g stroke="#315F49" stroke-width="7" stroke-linecap="round">
-    <path d="M42 222V152M504 227v-78M186 225v-47M390 230v-49"/>
-  </g>
-  <g fill="#397957">
-    <circle cx="42" cy="144" r="30"/><circle cx="504" cy="139" r="35"/>
-    <circle cx="179" cy="172" r="22"/><circle cx="390" cy="170" r="25"/>
-  </g>
-  <g fill="#D09B58">
-    <circle cx="38" cy="217" r="3"/><circle cx="522" cy="222" r="3"/><circle cx="170" cy="233" r="3"/>
-  </g>
-</svg></div>"""
 
 @st.cache_data(ttl=15, show_spinner=False)
 def _cached_get(path: str, params_key: str, admin: bool, token: str) -> tuple[int, Any]:
@@ -92,7 +59,7 @@ def _perform_request(
     # 问答等待上游模型，上传还需传输原件。索引任务由后端异步执行。
     if path == "/api/ask":
         timeout = 90.0
-    elif method == "POST" and path == "/api/admin/kb/documents":
+    elif method == "POST" and path.startswith(("/api/admin/kb/documents", "/api/admin/kb/publication-batches")):
         timeout = 60.0
     else:
         timeout = 5.0
@@ -122,7 +89,7 @@ def api_request(method: str, path: str, admin: bool = False, **kwargs: Any) -> t
     """
     token = st.session_state.get("admin_token")
     # 仅对无副作用、无额外请求头参数的 GET 走短缓存，写操作保持实时。
-    live_path = path.startswith(("/api/admin/kb/", "/api/citations/"))
+    live_path = path.startswith(("/api/admin/kb/", "/api/citations/", "/api/matters", "/api/admin/sop/"))
     cacheable = method == "GET" and not live_path and set(kwargs) <= {"params"}
     if cacheable:
         params = kwargs.get("params") or {}
@@ -160,7 +127,13 @@ def render_sources(citations: list[dict[str, Any]], message_key: str) -> None:
     for blocks in groups.values():
         first = blocks[0]
         indices = " ".join(f'[{b["idx"]}]' for b in blocks)
-        with st.expander(f'{first["doc_title"]} · {indices}', expanded=True):
+        with st.expander(f'{first["doc_title"]} · {indices}', expanded=False):
+            if len(blocks) > 1:
+                selected = st.selectbox(
+                    "定位出处", [b["idx"] for b in blocks], format_func=lambda i: f"[{i}]",
+                    key=f"source_{message_key}_{first['idx']}",
+                )
+                blocks = [block for block in blocks if block["idx"] == selected]
             for block in blocks:
                 page = f'第 {block["page"]} 页' if block.get("page") else "原文"
                 if block.get("page") and block.get("page_end") and block["page_end"] != block["page"]:
@@ -247,7 +220,9 @@ def render_chat_stream() -> None:
         render_assistant_identity()
         st.caption(f"{job.stage} · 已用时 {job.elapsed_ms() // 1000} 秒")
         for part in job.sections.values():
-            if part["answer"]:
+            if part.get("items"):
+                render_listing(part)
+            elif part["answer"]:
                 st.text(f"{part['topic']}：{part['answer']}")
         if job.citations:
             render_sources([job.citations[i] for i in sorted(job.citations)], "stream")
@@ -353,8 +328,10 @@ def render_answer(message: dict[str, Any], msg_idx: int, include_answer: bool = 
     render_assistant_identity()
     source = message.get("generation_source")
     label = {"llm": "DeepSeek 生成", "extractive": "本地原文抽取", "direct": "模型直答"}.get(source, "系统提示")
+    if any(part.get("items") for part in message.get("sections", [])) and source == "direct":
+        label = "原文清单"
     if message.get("planner_source") == "llm":
-        label = "模型拆题 · " + label
+        label = "模型规划 · " + label
     attempts = message.get("model_attempts")
     requests = f" · 上游请求 {attempts} 次" if attempts is not None else ""
     st.caption(f"{label} · 模型调用 {message.get('model_calls', 0)} 次{requests}")
@@ -393,11 +370,7 @@ def render_answer(message: dict[str, Any], msg_idx: int, include_answer: bool = 
 
         problems = message.get("problems") or []
         if problems:
-            reasons = [
-                str(p.get("reason", p)) if isinstance(p, dict) else str(p)
-                for p in problems[:3]
-            ]
-            st.warning("引用校验发现：" + "；".join(reasons))
+            st.caption("有些内容未通过出处核验，已省略。可展开参考资料核对原文。")
 
         followups = message.get("followups") or []
         if followups:
@@ -436,31 +409,27 @@ def render_chat() -> None:
     render_topbar("对话")
     render_mode_selector()
     if not st.session_state.messages:
-        hero_left, hero_right = st.columns([1.35, .75], gap="large")
+        hero_left, _ = st.columns([1.35, .75], gap="large")
         with hero_left:
             st.markdown(
                 """<div class="cg-page-kicker">GUET NANNING · CAMPUS GUIDE</div>
                 <div class="cg-page-title" style="font-size:42px;margin-top:15px">校园里的事，<br>问个明白。</div>
-                <div class="cg-page-desc" style="margin-top:13px">一份回答，一份依据。<br>报销、补卡、缓考，都可以直接问。</div>""",
+                <div class="cg-page-desc" style="margin-top:13px">一份回答，一份依据。<br>可咨询办理流程、材料与时间要求。</div>""",
                 unsafe_allow_html=True,
             )
-        with hero_right:
-            st.markdown(CAMPUS_ILLUSTRATION, unsafe_allow_html=True)
         prompt = st.chat_input("想问什么校园事务？", max_chars=500, key="chat_input")
         if prompt:
             submit_question(prompt)
             st.rerun()
-        st.markdown(
-            '<div class="cg-section">常见问题 / QUICK QUESTIONS</div>', unsafe_allow_html=True,
-        )
-        with st.container(key="suggest"):
-            for i, (topic, desc, question) in enumerate(SUGGESTIONS):
-                c1, c2, c3 = st.columns([.55, 1.25, 7.2], gap="small")
-                c1.caption(f"0{i + 1}")
-                c2.markdown(f"**{topic}**")
-                if c3.button(question, key=f"sug_{i}", width="stretch"):
-                    submit_question(question)
-                    st.rerun()
+        status, catalog = api_request("GET", "/api/matters")
+        if status == 200 and isinstance(catalog, dict) and catalog.get("matters"):
+            st.markdown("#### 常见问题")
+            with st.container(key="suggest"):
+                for item in catalog["matters"][:3]:
+                    question = f"{item['name']}怎么办理？"
+                    if st.button(question, key=f"sug_{item['id']}", width="stretch"):
+                        submit_question(question)
+                        st.rerun()
         st.markdown(
             '<div class="cg-source-meta">只依据已收录资料回答 · 每个有效来源均可展开查看</div>',
             unsafe_allow_html=True,
@@ -496,104 +465,6 @@ def render_chat() -> None:
     prompt = st.chat_input("继续提问……", max_chars=500, key="chat_input", disabled=busy)
     if prompt:
         submit_question(prompt)
-        st.rerun()
-
-
-def _submit_sop_step(value: str) -> None:
-    """向后端提交当前槽位答案并保存状态。"""
-    state = st.session_state.get("guide_state")
-    if not state:
-        return
-    status, data = api_request(
-        "POST",
-        f"/api/sop/{state['session_id']}/step",
-        json={"session_id": state["session_id"], "value": value},
-    )
-    if status == 200 and isinstance(data, dict):
-        st.session_state.guide_state = data
-    else:
-        detail = data.get("detail") if isinstance(data, dict) else data
-        st.session_state.guide_error = str(detail)
-
-
-def render_guide() -> None:
-    """渲染分栏进度、当前问题与完成清单。"""
-    render_topbar("办事向导")
-    state = st.session_state.get("guide_state")
-    if not state or state.get("status") == "cancelled":
-        render_matter_grid(api_request)
-        return
-
-    if state.get("status") == "active":
-        head, action = st.columns([6, 1.5])
-        with head:
-            st.markdown('<div class="cg-page-kicker">TRAVEL / SOP · 进行中</div>', unsafe_allow_html=True)
-            st.markdown(f'<div class="cg-page-title">{html.escape(state["matter_name"])}</div>', unsafe_allow_html=True)
-        if action.button("取消办理", key="sop_cancel_top"):
-            api_request("POST", f"/api/sop/{state['session_id']}/cancel")
-            st.session_state.guide_state = None
-            st.rerun()
-        progress, content = st.columns([.88, 2.12], gap="large")
-        with progress.container(border=True):
-            total = len(state.get("slots", {})) + len(state.get("missing_slots", []))
-            done = len(state.get("slots", {}))
-            st.markdown("**办理进度 / PROGRESS**")
-            st.metric("当前进度", f"{min(done + 1, max(total, 1))} / {max(total, 1)}")
-            slots = state.get("slots", {})
-            missing = state.get("missing_slots", [])
-            for key, value in slots.items():
-                st.markdown(f"✓ **{key}**")
-                st.caption(value)
-            for key in missing:
-                st.markdown(f"○ {key}")
-            st.divider()
-            st.caption("已收集信息仅用于本次办理会话。")
-        with content.container(border=True):
-            st.markdown('<div class="cg-page-kicker">当前问题 / CURRENT STEP</div>', unsafe_allow_html=True)
-            st.markdown(f"### {state.get('ask') or '请继续提供信息。'}")
-            st.caption("只填写办理必需的信息；如不确定，可以按步骤回退。")
-            answer = st.text_input("你的回答", key=f"sop_answer_{state['session_id']}_{state.get('current_slot')}")
-            c1, c2, c3 = st.columns([1.5, 1, 1])
-            if c1.button("提交回答", type="primary", disabled=not answer.strip(), width="stretch"):
-                _submit_sop_step(answer)
-                st.rerun()
-            if c2.button("上一步", disabled=not state.get("slots"), width="stretch"):
-                _submit_sop_step("上一步")
-                st.rerun()
-            if c3.button("重来", disabled=not state.get("slots"), width="stretch"):
-                _submit_sop_step("重来")
-                st.rerun()
-            st.warning(state["draft_notice"])
-        error = st.session_state.pop("guide_error", None)
-        if error:
-            st.error(error)
-        return
-
-    st.markdown('<div class="cg-page-kicker">SOP · COMPLETE</div>', unsafe_allow_html=True)
-    st.markdown(f'<div class="cg-page-title">{html.escape(state["matter_name"])} · 办理清单</div>', unsafe_allow_html=True)
-    st.success("信息已收集完成，请核对下面的步骤和清单。")
-    st.warning(state["draft_notice"])
-    left, right = st.columns([1, 1], gap="large")
-    with left.container(border=True):
-        st.markdown('<div class="cg-section">办理步骤 / STEPS</div>', unsafe_allow_html=True)
-        for index, step in enumerate(state.get("steps", []), 1):
-            st.markdown(f"**{index:02d}**　{step}")
-        st.caption(f"办理地点：{state.get('office') or '资料未提供'}")
-        st.caption(f"办理时限：{state.get('deadline') or '资料未提供'}")
-    with right.container(border=True):
-        st.markdown('<div class="cg-section">材料清单 / CHECKLIST</div>', unsafe_allow_html=True)
-        for index, item in enumerate(state.get("checklist", [])):
-            c1, c2 = st.columns([.5, .5])
-            c1.checkbox(item["item"], key=f"guide_{state['session_id']}_{index}")
-            c2.caption(item["where"])
-    export = [state["matter_name"], state["draft_notice"], "", "办理步骤："]
-    export.extend(f"{i}. {step}" for i, step in enumerate(state.get("steps", []), 1))
-    export += ["", "材料清单："]
-    export.extend(f"- [ ] {item['item']}：{item['where']}" for item in state.get("checklist", []))
-    done_actions, _ = st.columns([1.2, 4])
-    done_actions.download_button("导出清单", "\n".join(export), file_name=f"{state['matter_id']}-清单.txt", mime="text/plain", width="stretch")
-    if st.button("返回事项列表"):
-        st.session_state.guide_state = None
         st.rerun()
 
 
@@ -1039,7 +910,6 @@ def render_admin() -> None:
                 "ADMIN · CAMPUS DESK", "校园事务管理",
                 "管理端负责知识库、校园内容、通知与评测。学生端无需登录即可使用。",
             )
-            st.markdown(CAMPUS_ILLUSTRATION, unsafe_allow_html=True)
         with login.container(border=True):
             st.markdown('<div class="cg-page-kicker">SIGN IN</div>', unsafe_allow_html=True)
             st.markdown("### 管理员登录")
@@ -1063,6 +933,11 @@ def render_admin() -> None:
         render_admin_overview()
     elif admin_page == "知识库管理":
         render_admin_kb()
+    elif admin_page == "办事向导管理":
+        from web.guide_admin import render_admin_guides
+
+        render_page_head("ADMIN", "办事向导管理", "配置提问顺序和检索目标，发布后供用户办理。")
+        render_admin_guides(api_request)
     elif admin_page == "通知管理":
         render_admin_notices()
     elif admin_page == "校园内容管理":
@@ -1281,6 +1156,14 @@ def main() -> None:
     st.session_state.setdefault("admin_token", None)
 
     render_sidebar()
+    if not st.session_state.admin_ok:
+        for key in list(st.session_state):
+            if key.startswith("batch_") or key in {"matter_editor", "delete_matter"}:
+                st.session_state.pop(key, None)
+    if st.session_state.view == "admin" or st.session_state.page != "办事向导":
+        stop_guide_stream()
+        if st.session_state.get("guide_state"):
+            monitor_guide(api_request)
     if st.session_state.view == "admin" or st.session_state.page != "对话":
         _stop_chat_stream(keep_answer=True)
     if st.session_state.view == "admin":
@@ -1291,7 +1174,10 @@ def main() -> None:
     if page == "对话":
         render_chat()
     elif page == "办事向导":
-        render_guide()
+        render_topbar("办事向导")
+        render_guide(api_request, render_sources, render_search_results)
+        if st.session_state.get('guide_state'):
+            monitor_guide(api_request)
     elif page in CAMPUS_PAGES:
         render_topbar(page)
         render_campus(CAMPUS_PAGES[page], campus_request)

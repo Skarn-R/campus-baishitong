@@ -16,8 +16,10 @@ import config
 
 
 class ChatStream:
-    def __init__(self, base_url: str, query: str, context: dict[str, Any] | None) -> None:
+    def __init__(self, base_url: str, query: str, context: dict[str, Any] | None, *,
+                 guide: dict[str, str] | None = None) -> None:
         self.query = query
+        self._guide = guide
         self.started = time.monotonic()
         self.stage = "正在连接问答服务"
         self.sections: dict[str, dict[str, Any]] = {}
@@ -59,14 +61,20 @@ class ChatStream:
         token: str | None = None
         request_id: str | None = None
         body = {"query": self.query, "profile": "smart", "stream": True,
-                "progress": True, "stream_mode": "sentence", "context": context}
+                "progress": True, "structured": True, "stream_mode": "sentence", "context": context}
+        path = "/api/ask"
+        headers = {}
+        if self._guide:
+            path = f"/api/sop/{self._guide['session_id']}/generate"
+            headers["X-Guide-Token"] = self._guide["session_token"]
+            body = {"generation_id": self._guide["generation_id"]}
         read_timeout = max(8, config.sse_heartbeat_interval() * 2)
         async with httpx.AsyncClient(base_url=base_url, timeout=httpx.Timeout(read_timeout, connect=5),
                                      trust_env=config.use_system_proxy(base_url)) as client:
 
             async def read() -> None:
                 nonlocal token, request_id
-                async with client.stream("POST", "/api/ask", json=body) as response:
+                async with client.stream("POST", path, headers=headers, json=body) as response:
                     response.raise_for_status()
                     event = ""
                     async for line in response.aiter_lines():
@@ -86,7 +94,8 @@ class ChatStream:
             read_task = asyncio.create_task(read())
             stop_task = asyncio.wrap_future(self._stop)
             try:
-                async with asyncio.timeout(config.ask_total_timeout() + 5):
+                budget = config.ask_total_timeout() if self._guide else config.smart_total_timeout()
+                async with asyncio.timeout(budget + 5):
                     completed, _ = await asyncio.wait((read_task, stop_task), return_when=asyncio.FIRST_COMPLETED)
                     if stop_task in completed and not read_task.done() and token and request_id:
                         # 显式取消失败时，关闭 SSE 连接仍会触发后端断开处理。
@@ -123,6 +132,13 @@ class ChatStream:
                 self._sequence = data["seq"]
                 self.sections[data["task_id"]]["answer"] += data["text"]
                 self.citations.update((entry["idx"], entry) for entry in data["citations"])
+            elif event == "table_start":
+                self.sections[data["task_id"]].update(answer=data["summary"], summary=data["summary"], items=[])
+            elif event == "table_row":
+                part = self.sections[data["task_id"]]
+                part["items"].append(data["row"])
+                citation = data["citation"]
+                self.citations[citation["idx"]] = citation
             elif event == "section_done":
                 self.sections[data["task_id"]] = data
             elif event == "final":

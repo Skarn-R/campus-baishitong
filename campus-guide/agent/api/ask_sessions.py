@@ -20,6 +20,7 @@ class AskStream:
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
     finished: bool = False
+    result_status: str | None = None
 
 
 class AskStreams:

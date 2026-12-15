@@ -54,8 +54,12 @@ def ask_total_timeout() -> float:
     return min(600.0, max(1.0, _float("ASK_TOTAL_TIMEOUT", 60)))
 
 
+def smart_total_timeout() -> float:
+    return min(90.0, max(1.0, _float("SMART_TOTAL_TIMEOUT", 90)))
+
+
 def planner_timeout() -> float:
-    return min(ask_total_timeout(), max(0.1, _float("PLANNER_TIMEOUT", 20)))
+    return min(ask_total_timeout(), max(0.1, _float("PLANNER_TIMEOUT", 12)))
 
 
 def smart_max_tasks() -> int:

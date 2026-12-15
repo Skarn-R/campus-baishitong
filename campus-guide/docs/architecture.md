@@ -4,7 +4,7 @@
 
 | 层 | 目录 | 职责 |
 |---|---|---|
-| 入口层 | `web/` | 主界面：对话 / 办事向导 / 校园速查 / 校园生活 / 管理后台；后台独立侧栏：概览 / 知识库管理 / 通知管理 / 校园内容管理 / 入库任务 / 评测看板 / 日志管理。仅通过 HTTP 访问后端，后台需登录 |
+| 入口层 | `web/` | 主界面：对话 / 办事向导 / 校园速查 / 校园生活 / 管理后台；后台独立侧栏：概览 / 知识库管理 / 办事向导管理 / 通知管理 / 校园内容管理 / 入库任务 / 评测看板 / 日志管理。仅通过 HTTP 访问后端，后台需登录 |
 | 编排层 | `agent/` | 路由、生成、会话、办事状态机、工具调用 |
 | 检索层 | `retrieval/` | 双路召回、RRF、重排、引用校验 |
 | 知识层 | `kb/` | 解析、清洗、切块、元数据、建索引 |
@@ -58,6 +58,7 @@ kb/structure.py · kb/structured_chunks.py · kb/repositories.py
 | `routers/ops.py` | 运维 | `GET /api/health`、`POST /api/feedback`、`GET /api/stats` |
 | `routers/search.py` | 检索 | `POST /api/search` |
 | `routers/ask.py` | 问答 | `POST /api/ask`、`POST /api/ask/{request_id}/cancel` |
+| `routers/sop_admin.py` | 事项配置及发布 | `/api/admin/sop/matters` |
 | `routers/sop.py` | 办事向导 | `GET /api/matters`、`POST /api/sop/*` |
 | `routers/tools.py` | 工具 | `GET /api/tools/{name}` |
 | `routers/kb.py` | 公开文档与历史引用 | `/api/docs`、`/api/citations/{chunk_id}` |
@@ -81,20 +82,20 @@ kb/structure.py · kb/structured_chunks.py · kb/repositories.py
 对话入口在提交时固定查询模式。资料检索通过 `/api/search` 返回候选原文。新版问答显式设置 `profile=smart`，省略时走兼容流程。路由层对 JSON、SSE 共用事件生成器。问答默认每个来源 IP 每分钟 20 次，多用户通过同一个 Streamlit 服务访问时可能共享该额度。
 
 1. `agent/conversation.py` 从当前会话接受有限的主题和近期问题。每轮重新检索，历史回答不进入证据集。
-2. `agent/query_planner.py` 优先用规则识别单事项和明确分隔的多事项。规则无法确定事项、需要理解指代或检索弱命中时，最多请求模型规划一次。规划结果经 Pydantic 校验，事项 ID 对照 YAML 核实。泛问报销时先澄清费用类型。
-3. 事项 YAML 可配置 `search_terms`，按所问字段补充短检索词，保留首个查询并遵守每项查询上限。仅知识块可作为事实依据。`agent/evidence.py` 各事项独立检索，按知识块去重、轮流分配，再按任务记录允许引用的全局编号。
-4. `agent/api/smart.py` 汇总可回答事项，共享一次生成。`agent/stream_parser.py` 保留跨分片边界的任务标签、句子与出处。`retrieval/cite.py` 按本项证据检查引用、数字、单位和词面支撑。模型中断时保留已核验内容。
-5. `web/chat_stream.py` 后台读取 SSE，有界队列把事件交给 Streamlit 页面片段。停止、切换资料检索或离开对话会请求取消。若尚未收到凭证，直接关闭 SSE。`web/chat.py` 显示分项与向导入口，点击后仅提交事项 ID，办事向导保留独立的槽位会话。
+2. `agent/query_planner.py` 先请求模型识别事项、已给条件、检索表达及阅读范围。`agent/reasoning/coordinator.py` 根据证据缺口至多追加两轮复核。规划结果经 Pydantic 校验，事项 ID 对照已发布目录核实。
+3. 管理员可配置 `search_keywords` 补充检索词，保留首个查询并遵守每项查询上限。仅知识块可作为事实依据。`agent/evidence.py` 各事项独立检索，按知识块去重、轮流分配，再按任务记录允许引用的全局编号。
+4. `agent/api/smart.py` 汇总可回答事项，清单可直接按原文逐行输出，其余事项共享一次生成。详见[问答维护说明](reasoning.md)。`agent/stream_parser.py` 保留跨分片边界的任务标签、句子与出处。`retrieval/cite.py` 按本项证据检查引用、数字、单位和词面支撑。模型中断时保留已核验内容。
+5. `web/chat_stream.py` 后台读取 SSE，有界队列把事件交给 Streamlit 页面片段。停止、切换资料检索或离开对话会请求取消。若尚未收到凭证，直接关闭 SSE。`web/chat.py` 显示分项与向导入口，点击后仅提交事项 ID，办事向导保留独立的槽位会话。`agent/sop/generation.py` 构建单项查询，复用证据分配、模型并发限制、流式取消及引用验证。详见[向导说明](guide.md)。
 
 | 配置 | 默认值 | 作用 |
 |---|---:|---|
-| `ASK_TOTAL_TIMEOUT`、`PLANNER_TIMEOUT` | 60、20 秒 | 单轮总预算和模型规划调用预算 |
+| `SMART_TOTAL_TIMEOUT`、`ASK_TOTAL_TIMEOUT`、`PLANNER_TIMEOUT` | 90、60、12 秒 | 普通智能问答、向导及首次规划的独立预算 |
 | `LLM_CONNECT_TIMEOUT`、`LLM_FIRST_CONTENT_TIMEOUT`、`LLM_STREAM_IDLE_TIMEOUT` | 8、25、15 秒 | 智能问答的连接、生成首个有效正文和正文流空闲预算，均受单轮剩余时间限制 |
 | `LLM_MAX_CONCURRENCY`、`LLM_QUEUE_TIMEOUT`、`SMART_RETRIEVAL_WORKERS` | 4、5 秒、4 | 同步与异步模型请求共用的进程内并发额度、排队预算和智能问答检索线程数 |
 | `LLM_MAX_CONNECTIONS`、`LLM_MAX_KEEPALIVE_CONNECTIONS`、`LLM_KEEPALIVE_EXPIRY` | 8、4、30 秒 | HTTP 连接池大小、空闲连接上限和保留时间 |
 | `SSE_HEARTBEAT_INTERVAL` | 2 秒 | 流式问答等待期间的心跳间隔 |
 | `SMART_MAX_TASKS`、`SMART_MAX_QUERIES_PER_TASK` | 5、2 | 每轮事项数、各项查询表达数 |
-| `SMART_MAX_EVIDENCE` | 10 | 去重后总证据预算，至少留出每项一个名额 |
+| `SMART_MAX_EVIDENCE` | 10 | 常规证据预算，清单增加对应行数和总述，合计最多 60 块 |
 | `CHAT_CONTEXT_TURNS`、`CHAT_CONTEXT_MAX_CHARS` | 3、1500 | 近期对话轮数与字符预算 |
 
 ```text
@@ -113,7 +114,7 @@ kb/structure.py → kb/structured_chunks.py → SQLite 处理版本
 
 - 知识层以 SQLite 保存版本、解析结构、知识块、任务和事件。原件按内容摘要保存。应用层在 `agent/knowledge/` 协调解析、发布和索引。
 - 检索层以有效语料构建 BM25，融合 Chroma、标题及条款召回。Hash 是默认嵌入，可切换本地 BGE。索引根据嵌入配置绑定，构建失败时保留旧集合。
-- 编排层使用规则路由和材料约束生成。模型不可用时，智能问答提供切换入口，兼容问答沿用抽取式兜底。
+- 编排层使用基础路由、模型规划和材料约束生成。模型不可用时，智能问答提供切换入口，兼容问答沿用抽取式兜底。
 - 管理认证：`.env` 的 `ADMIN_PASSWORD` 明文兼容值或 `ADMIN_PASSWORD_HASH` scrypt 哈希 + 内存 token（默认 8h）+ `X-Admin-Token`；当前受保护接口要求二者至少配置一个。
 - 知识库管理支持预览发布、明确的版本替代关系、定时生效、禁用、回收站、在线数据清理和索引校验。操作及迁移流程见 [知识库维护](knowledge.md)。
 - 元数据规则第 3 版增加标题建议。提取器依次检查文头、开头的标题块或独立标题、原文件名。`DraftIngestion._apply_suggestions` 统一处理首次解析和重新解析。旧记录缺少标题来源时，使用旧结构块复核自动标题，保留人工编辑值。
@@ -128,7 +129,7 @@ kb/structure.py → kb/structured_chunks.py → SQLite 处理版本
 - 评测：`data/eval/questions.csv` 提供 30 道示例题；`eval/run_eval.py` 通过 HTTP 执行 7 种模式，产物写入 `eval/results/` 并自动生成 `eval/report.md`（10 列指标表 + 口径与限制章节，全部由脚本产出）。2026-12-11 完整复测 210 条、0 请求错误、仅 1 条降级，完整系统要点达标率 83.3%；`GET /api/eval/summary` 供看板读取。
 - 多事项规划采用 `prompts/planner.txt`，分项生成采用 `prompts/smart_answer.txt`。原有正则拆分继续供兼容流程和规划格式错误时使用。智能问答可选择接收 SSE 进度，详见 [接口契约](api.md)。
 - 性能日志：`ask_retrieval_timing` 与 `ask_phase_timing` 记录检索、生成、引用校验耗时及命中/子问题计数，不写问题正文。
-- 前端：主界面 5 页，管理后台 7 个模块；后台操作需登录，接口不可用时提示错误。
+- 前端：主界面 5 页，管理后台 8 个模块；后台操作需登录，接口不可用时提示错误。
 
 ## 目录与分工映射
 
@@ -143,7 +144,7 @@ kb/structure.py → kb/structured_chunks.py → SQLite 处理版本
 
 - 不做教务系统对接，不查个人成绩、不代选课。
 - 不采集个人信息，知识库只使用公开文件。
-- 首版只覆盖少量高频事项，不做全科覆盖。
+- 向导覆盖范围取决于已发布事项和生效资料。
 - 校园内容使用嵌入式 SQLite，不需单独部署数据库服务；首版不引入消息队列或分布式缓存。
 
 ## 版本验证

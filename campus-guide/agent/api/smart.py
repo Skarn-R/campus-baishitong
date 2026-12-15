@@ -11,16 +11,20 @@ from typing import Any
 import config
 from agent.api import common
 from agent.api.ask_flow import CHITCHAT_ANSWER, INVALID_ANSWER, _state, problems_out, split_coordinated_query
-from agent.api.models import AnswerSection, AskRequest, AskResponse, Citation, Confidence
+from agent.api.models import AnswerSection, AskRequest, AskResponse, Citation, Confidence, GuideAsk
 from agent.api.smart_runtime import SmartRuntime, model_text
-from agent.conversation import ambiguous_reference, resolve_context
-from agent.evidence import TaskEvidence, allocate_evidence, retrieve_task
+from agent.conversation import ambiguous_reference, clarification, resolve_context
+from agent.evidence import TaskEvidence, allocate_evidence, investigate, retrieve_task
 from agent.generate import SectionLineParser, cited_indices, smart_messages
 from agent.llm_guard import CallMetrics, RetryNotice, remaining
 from agent.query_planner import (
-    BROAD_REIMBURSEMENT, QueryPlan, explicit_tasks, local_task, needs_planning, parse_plan, plan_messages,
+    QueryPlan, local_task, parse_plan, plan_messages,
 )
+from agent.reasoning.conditions import alternatives, comparisons, expired_window, shared_limits, tier_lines
+from agent.reasoning.coordinator import supplement
+from agent.reasoning.listing import build_listing
 from agent.stream_parser import SectionSentenceParser
+from agent.sop.generation import PROMPT as GUIDE_PROMPT, guide_task
 from retrieval.cite import is_refusal, verify_section
 from retrieval.hybrid import SearchHit
 
@@ -35,13 +39,29 @@ Event = tuple[str, Any]
 def _section(task_id: str, group: TaskEvidence) -> AnswerSection:
     task = group.task
     section = AnswerSection(task_id=task_id, topic=task.topic, status="refused", answer=NO_EVIDENCE)
+    if task.pending_field:
+        section.pending_field = task.pending_field
+        section.clarification_count = group.clarification_count + 1
+        section.clarification = f"请问你的{task.pending_field}是什么？"
+        options = [v for v in task.options if any(v in h["text"] for h in group.hits)
+                   or (v.startswith(("已", "未")) and len(v) > 2 and v[1:] in task.pending_field)]
+        if task.intent == "overview" and not task.user_facts:
+            choices = next((names for h in group.hits if len(names := alternatives(h["text"])) > 1), [])
+            if choices:
+                section.pending_field = "申请依据"
+                section.clarification = f"你准备使用哪一项申请？例如{choices[0]}或{choices[1]}。"
+                options = choices
+            elif "条件" in task.pending_field or "资格" in task.pending_field:
+                section.pending_field = "咨询方向"
+                section.clarification = "你想先了解申请条件，还是直接看办理流程？"
+                options = ["申请条件", "办理流程"]
+        section.followups = [*options[:4], f"查看{task.topic}的完整规定"]
     if task.need_clarification:
         section.status = "clarify"
-        if "报销" in task.topic:
-            section.answer = BROAD_REIMBURSEMENT
-            section.followups = ["差旅费报销需要哪些材料？", "其他费用报销"]
-        else:
-            section.answer = "请补充你想咨询的具体事项或办理环节。"
+        section.answer = section.clarification or "请补充你想咨询的具体事项或办理环节。"
+    elif not group.hits and section.clarification:
+        section.status = "clarify"
+        section.answer = section.clarification
     elif group.missing_amount:
         section.answer = "现有资料未明确具体金额。"
     return section
@@ -53,6 +73,12 @@ def _verify(
     conflict = text.startswith("材料冲突")
     text = text.removeprefix("材料冲突").lstrip("：，。 ")
     accepted, problems = verify_section(text, evidence)
+    if section.conditions and not conflict:
+        # 已显式展示分档和共同限制，生成器只能补充其他条款。
+        covered = set(cited_indices("".join(section.conditions)))
+        accepted = [sentence for sentence in accepted if not set(cited_indices(sentence)) <= covered]
+    if section.answer_type == "overview" and not conflict:
+        accepted = accepted[:max(0, 2 - section.answer.count("。"))]
     response.problems.extend(problems_out(problems))
     appended = "".join(accepted)
     section.answer += appended
@@ -105,13 +131,20 @@ def _citation(index: int, hit: SearchHit) -> Citation:
 
 
 def _complete_section(part: AnswerSection, group: TaskEvidence, incomplete_evidence: bool) -> None:
+    if part.clarification and part.status != "conflict":
+        part.answer = (part.answer + "\n" if part.answer else "") + part.clarification
+        if not part.citation_indices:
+            part.status = "clarify"
+        return
     if part.status == "conflict":
         part.answer = CONFLICT_NOTICE + part.answer
     elif part.citation_indices and (incomplete_evidence or group.missing_amount):
         part.status = "partial"
-        part.answer += MISSING_AMOUNT if group.missing_amount else PARTIAL_EVIDENCE
+        if not part.conditions and not part.time_notice:
+            part.answer += MISSING_AMOUNT if group.missing_amount else PARTIAL_EVIDENCE
     elif not part.answer:
-        part.answer = NO_EVIDENCE
+        part.answer = ("已找到相关材料，但暂时无法核实具体结论。请查看资料原文。"
+                       if incomplete_evidence else NO_EVIDENCE)
 
 
 async def _section_text(
@@ -119,8 +152,12 @@ async def _section_text(
     runtime: SmartRuntime, deadline: float, metrics: CallMetrics, on_retry: RetryNotice | None,
 ) -> AsyncGenerator[tuple[str, str], None]:
     ids = [str(task["id"]) for task in tasks]
+    if isinstance(req, GuideAsk):
+        tasks[0]["guide"] = {"goal": req.goal, "conditions": req.conditions, "keywords": req.keywords}
     parser = SectionSentenceParser(ids) if req.stream_mode == "sentence" else SectionLineParser(ids)
     messages = smart_messages(state["generator"], req.query, hits, tasks)
+    if isinstance(req, GuideAsk):
+        messages[0]["content"] += "\n" + GUIDE_PROMPT
     async with aclosing(model_text(
         state["llm"], runtime.pool, messages, config.llm_temperature(),
         stream=True, deadline=deadline, metrics=metrics, on_retry=on_retry,
@@ -132,6 +169,21 @@ async def _section_text(
         yield item
     if isinstance(parser, SectionSentenceParser) and parser.incomplete:
         raise RuntimeError("模型输出的分项或句子不完整")
+
+
+async def _finish_live(response: AskResponse, hits: list[SearchHit], runtime: SmartRuntime,
+                       deadline: float, service: Any) -> None:
+    live = getattr(service, "live", None)
+    used = {i for part in response.sections for i in part.citation_indices}
+    if callable(live) and used:
+        ids = [hits[i - 1]["chunk_id"] for i in used]
+        valid = await runtime.run_local(deadline, live, ids) if deadline > time.monotonic() else set()
+        for i, part in enumerate(response.sections):
+            if any(hits[n - 1]["chunk_id"] not in valid for n in part.citation_indices):
+                response.sections[i] = AnswerSection(task_id=part.task_id, topic=part.topic, status="interrupted",
+                                                     answer="资料在回答期间发生变更，请重新查询。")
+                response.result_status = "interrupted"
+    _finish(response, hits)
 
 
 async def _generate(
@@ -154,20 +206,60 @@ async def _generate(
         if group.hits:
             section.answer = ""
         response.sections.append(section)
+        section.answer_type = group.task.intent
+        build_listing(group, positions, section)
+        if section.items:
+            continue
         if group.hits:
             scope = {positions[h["chunk_id"]]: h["text"][:800] for h in group.hits}
+            asks_conditions = ("eligibility" in group.task.requested_fields or
+                               any(w in group.user_input for w in ("条件", "要求", "门槛")))
+            if group.task.intent in {"eligibility", "temporal", "procedure", "overview"} or asks_conditions:
+                for hit in group.hits:
+                    idx = positions[hit["chunk_id"]]
+                    claims = []
+                    if group.task.intent == "eligibility":
+                        claims = comparisons(group.user_input, hit["text"], group.subject)
+                        if claims:
+                            claims.extend(shared_limits(hit["text"]))
+                    if not claims and asks_conditions and group.task.intent != "overview":
+                        claims = tier_lines(hit["text"])
+                    for claim in claims:
+                        section.conditions.append(f"{claim}[{idx}]。")
+                    notice = expired_window(hit["text"], hit["doc_title"])
+                    if notice and group.task.intent in {"eligibility", "temporal", "procedure", "overview"}:
+                        section.time_notice = f"{notice}[{idx}]。当前受理情况需核对后续通知。"
+                section.answer = "\n".join(filter(None, [*section.conditions, section.time_notice]))
+                if section.answer:
+                    section.citation_indices = list(dict.fromkeys(cited_indices(section.answer)))
+                    section.status = "partial"
             scopes[task_id] = (section, group, scope)
             tasks.append({"id": task_id, "topic": section.topic, "allowed": list(scope),
-                          "queries": group.task.search_queries, "fields": group.task.requested_fields})
+                          "queries": group.task.search_queries, "fields": group.task.requested_fields,
+                          "intent": group.task.intent, "verified": section.answer})
     enhanced = req.stream and req.stream_mode == "sentence"
     sequence = 0
     if enhanced:
         yield "tasks", {"tasks": [{"task_id": part.task_id, "topic": part.topic} for part in response.sections]}
         for part in response.sections:
+            if part.items and req.structured:
+                yield "table_start", {"task_id": part.task_id, "summary": part.summary}
+                for row in part.items:
+                    yield "table_row", {"task_id": part.task_id, "row": row.model_dump(),
+                                        "citation": _citation(row.citation, hits[row.citation - 1]).model_dump()}
+                yield "table_end", {"task_id": part.task_id}
+            elif part.answer and part.citation_indices:
+                sequence += 1
+                yield "delta", {"task_id": part.task_id, "seq": sequence, "text": part.answer,
+                                "citations": [_citation(i, hits[i - 1]).model_dump() for i in part.citation_indices]}
+            if part.clarification and req.structured:
+                yield "clarification", {"task_id": part.task_id, "question": part.clarification}
             if part.task_id not in scopes:
                 yield "section_done", part.model_dump()
     if not tasks:
-        _finish(response, hits)
+        if any(part.items for part in response.sections):
+            response.generation_source = "direct"
+        await _finish_live(response, hits, runtime, deadline, state["service"])
         return
     yield "progress", {"stage": "generation", "message": "正在整理分项回答"}
     response.model_calls += 1
@@ -240,20 +332,7 @@ async def _generate(
         if enhanced:
             yield "section_done", part.model_dump()
     response.generation_source = "llm" if seen else "none"
-    used = {i for part in response.sections for i in part.citation_indices}
-    if callable(live) and used:
-        ids = [hits[i - 1]["chunk_id"] for i in used]
-        # 已传输的事件无法撤回。最终响应移除在问答期间失效的分项。
-        valid = await runtime.run_local(deadline, live, ids) if deadline > time.monotonic() else set()
-        for part in response.sections:
-            if any(hits[i - 1]["chunk_id"] not in valid for i in part.citation_indices):
-                part.answer = "资料在回答期间发生变更，请重新查询。"
-                part.status = "interrupted"
-                part.citation_indices.clear()
-                part.matter_id = None
-                part.guide_available = False
-                response.result_status = "interrupted"
-    _finish(response, hits)
+    await _finish_live(response, hits, runtime, deadline, state["service"])
 
 
 async def _execute(
@@ -275,7 +354,7 @@ async def _execute(
         response.answer = "当前知识库暂无资料。"
         return
     yield "progress", {"stage": "planning", "message": "正在理解问题"}
-    engine = common.sop_engine()
+    engine = await runtime.run_local(deadline, common.sop_engine)
     context = resolve_context(query, req.context.model_dump() if req.context else {}, engine)
     if ambiguous_reference(query, context):
         response.result_status = "clarify"
@@ -285,33 +364,19 @@ async def _execute(
         return
     response.planner_source = "rule"
     groups: list[TaskEvidence] = []
-    retrieval_started = time.monotonic()
-    if not needs_planning(query, engine) and not context:
-        yield "progress", {"stage": "retrieval", "message": "正在检索校园资料"}
-        first = await runtime.run_local(deadline, retrieve_task, local_task(query, engine), state["service"])
+    retrieval_started = time.monotonic()  # 向导无需模型规划
+
+    if isinstance(req, GuideAsk):
+        yield "progress", {"stage": "retrieval", "message": "正在核对适用的办理资料"}
+        task = guide_task(query, req.goal, req.keywords, req.conditions)
+        # 即便零命中也保留此任务，禁止落入普通问答的模型拆题分支。
+        groups.append(await runtime.run_local(deadline, retrieve_task, task, state["service"]))
         timings["retrieval_ms"] = round((time.monotonic() - retrieval_started) * 1000)
-        if first.hits or first.task.need_clarification or first.missing_amount:
-            groups.append(first)
-    if not groups and not context:
-        tasks = explicit_tasks(query, engine)
-        if len(tasks) > config.smart_max_tasks():
-            response.result_status = "clarify"
-            response.answer = f"每次最多处理 {config.smart_max_tasks()} 个事项，请分批提问。"
-            return
-        if tasks:
-            yield "progress", {"stage": "retrieval", "message": "正在分别检索各事项的校园资料"}
-            candidates = []
-            for task in tasks:
-                group = await runtime.run_local(deadline, retrieve_task, task, state["service"])
-                candidates.append(group)
-            timings["retrieval_ms"] = round((time.monotonic() - retrieval_started) * 1000)
-            if all(group.hits or group.task.need_clarification or group.missing_amount for group in candidates):
-                groups = candidates
-    if not groups:
+    else:
         planning_started = time.monotonic()
         response.model_calls += 1
         try:
-            planner_deadline = min(deadline, time.monotonic() + config.planner_timeout())
+            planner_deadline = min(deadline, time.monotonic() + min(12, config.planner_timeout()))
             raw = "".join([piece async for piece in model_text(
                 state["llm"], runtime.pool, plan_messages(query, engine, context), 0.0,
                 stream=False, deadline=planner_deadline, metrics=metrics, on_retry=on_retry,
@@ -322,7 +387,10 @@ async def _execute(
         except ValueError:
             common.log_event(logging.WARNING, "invalid_smart_plan")
             split = split_coordinated_query(query)
-            if len(split) < 2 or len(engine.matches(query)) > len(split):
+            matches = engine.matches(query)
+            if len(split) < 2 and not context and len(matches) == 1:
+                split = [query]
+            if not split or (len(split) < 2 and not matches) or len(matches) > len(split):
                 response.result_status = "clarify"
                 response.answer = "暂时无法确定各项需求，请分别说明想办理的事项。"
                 return
@@ -332,14 +400,38 @@ async def _execute(
             response.answer = f"每次最多处理 {config.smart_max_tasks()} 个事项，请分批提问。"
             return
         for index, task in enumerate(plan.tasks):
+            count = context.get("clarification_count", 0) if len(plan.tasks) == 1 else 0
+            if len(plan.tasks) == 1:
+                pending = task.pending_field or ("咨询方向" if task.intent == "overview" else None)
+                task.pending_field = clarification(query, pending, count)
+                if (count >= 2 and task.intent == "overview") or "完整规定" in query:
+                    task.need_clarification = False
+                    task.intent = "summary"
+                    task.reading = "section"
+                if count >= 2 or (task.pending_field and task.intent == "overview"):
+                    task.need_clarification = False
+            else:
+                task.pending_field = None
             remaining(deadline)
             yield "progress", {"stage": "retrieval", "task_count": len(plan.tasks), "completed": index,
                                "message": f"已识别 {len(plan.tasks)} 个事项，正在核对第 {index + 1} 项资料"}
             one_retrieval_started = time.monotonic()
-            groups.append(await runtime.run_local(deadline, retrieve_task, task, state["service"]))
+            groups.append(await runtime.run_local(deadline, investigate, task, state["service"],
+                                                  query if len(plan.tasks) == 1 and not context else ""))
+            groups[-1].clarification_count = count
             timings["retrieval_ms"] = timings.get("retrieval_ms", 0) + round(
                 (time.monotonic() - one_retrieval_started) * 1000
             )
+        response.retrieval_rounds = sum(not group.task.need_clarification for group in groups)
+        review_start = time.monotonic()
+        async for message in supplement(query, groups, state, response, runtime, deadline, metrics, on_retry):
+            yield "progress", {"stage": "retrieval", "message": message}
+        timings["review_ms"] = round((time.monotonic() - review_start) * 1000)
+    for group in groups:
+        facts = " ".join(group.task.user_facts)
+        group.user_input = query if len(groups) == 1 else facts
+        if context and facts and not any(ch.isdigit() for ch in query):
+            group.user_input = facts
     hits = allocate_evidence(groups)
     async with aclosing(_generate(
         response, groups, hits, req, state, deadline, timings, monotonic_started, runtime, metrics, on_retry,
@@ -354,9 +446,10 @@ async def run_smart(
     started = time.time()
     monotonic_started = time.monotonic()
     timings: dict[str, int] = {}
-    deadline = time.monotonic() + config.ask_total_timeout()
+    deadline = monotonic_started + (config.ask_total_timeout() if isinstance(req, GuideAsk) else config.smart_total_timeout())
     state = (await runtime.run_local(deadline, _state)).copy()
-    route = state["router"].route(req.query)["route"]
+    route = "procedure" if isinstance(req, GuideAsk) else (await runtime.run_local(
+        deadline, state["router"].route, req.query))["route"]
     response = AskResponse(msg_id=msg_id, route=route, profile="smart", result_status="refused", latency_ms=0,
                            answer=NO_EVIDENCE, confidence=Confidence(level="low", reason="材料支撑不足"))
     metrics = CallMetrics()

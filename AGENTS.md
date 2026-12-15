@@ -47,7 +47,7 @@ campus-guide/
 ├── agent/                 意图路由、模型生成、会话、工具和 API
 │   ├── api/               FastAPI 应用、模型、状态、安全、问答流程与路由
 │   │   └── routers/       按业务域拆分的接口模块
-│   ├── sop/               YAML 驱动的办事状态机和事项配置
+│   ├── sop/               动态事项目录、配置校验、存储和检索任务
 │   └── tools/             天气、校历、电话、空教室工具适配器
 ├── retrieval/             嵌入、BM25/向量召回、RRF、重排和引用校验
 ├── kb/                    资料解析、清洗、切块、建库、文档治理、通知和校园内容存储
@@ -89,13 +89,13 @@ web/ ──HTTP──▶ agent/api/ ──▶ agent/ 编排与业务流程
 
 `web/app.py` 与 `web/chat.py` 在提交时固定模式，按历史消息自身的模式回放。资料检索仅调用 `POST /api/search`，独立于问答上下文。智能问答显式请求 `POST /api/ask` 的 `profile=smart`。省略该字段默认走 `legacy`，兼容原有抽取式兜底与消融评测。
 
-智能问答由 `agent/api/smart.py` 编排。简单问题直接检索。多事项、指代追问和弱命中可经 `agent/query_planner.py` 规划一次，所有事项共享一次生成。每项仅使用 `agent/evidence.py` 分配的资料。模型故障需由用户手动切换检索。历史问题只用于理解需求，制度事实每轮重新检索。向导由 `agent/sop/engine.py` 加载 YAML，点击入口后只传事项 ID。
+智能问答由 `agent/api/smart.py` 编排。普通咨询先由 `agent/query_planner.py` 规划，`agent/reasoning/` 最多补查两轮并预留一次生成。全轮最多四次逻辑调用、90 秒。结构清楚的清单可直接引用原文。维护时同步检查 `tests/test_reading.py`、`tests/test_relations.py` 和 [问答维护说明](campus-guide/docs/reasoning.md)。每项仅使用 `agent/evidence.py` 分配的资料。模型故障需由用户手动切换检索。历史问题只用于理解需求，制度事实每轮重新检索。向导由 `agent/sop/engine.py` 匹配 SQLite 中的已发布事项。入口只传事项 ID，`agent/session.py` 保存独立会话。向导复用逐句核验流，不调用规划模型。详见 `campus-guide/docs/guide.md`。
 
 维护智能问答时运行 `tests/test_chat_modes.py`、`tests/test_ask_stream_http.py`、`tests/test_chat_ui.py` 及完整测试。双模式对照入口为 `python -m eval.run_comparison`，结果独立写入 `eval/results/comparison/`。真实评测会调用配置的模型服务。
 
 ### 知识入库
 
-`agent/knowledge/` 编排草稿入库、持久任务、版本发布和索引切换。`kb/structure.py` 和 `kb/structured_chunks.py` 保存结构与原文定位。`kb/versions.py` 管理版本状态，SQLite 保存原件登记、知识块和任务。本地 Chroma 与 BM25 从 SQLite 的处理版本构建。管理员通过 `/api/admin/kb` 管理入库和索引。维护步骤见 `campus-guide/docs/knowledge.md`。
+`agent/knowledge/` 编排草稿入库、持久任务、版本发布和索引切换。`kb/structure.py` 和 `kb/structured_chunks.py` 保存结构与原文定位。`kb/versions.py` 管理版本状态，SQLite 保存原件登记、知识块和任务。本地 Chroma 与 BM25 从 SQLite 的处理版本构建。管理员通过 `/api/admin/kb` 管理入库和索引。批量发布经 `agent/knowledge/publication.py` 冻结范围并复用逐份发布任务，不能绕开元数据和版本检查。维护步骤见 `campus-guide/docs/knowledge.md`。
 
 `kb/metadata/` 从结构块提取标题、部门、发布日期和有效期。网页头别名和已核实的官网来源映射集中在 `headers.py`。首次解析填充空缺，待发布稿重新解析仅更新未确认且仍与上次建议一致的自动值，重新切块复用来源记录。规则变更时检查 `storage.RULE_VERSION`。发布日期占位、上传日及冲突调整值只用于管理，公开文档、检索、问答和通知通过 `PUBLIC_EFFECTIVE_DATE` 统一过滤。修改相关逻辑时运行 `tests/test_knowledge_headers.py`、`tests/test_knowledge_metadata.py`、`tests/test_knowledge_ui.py` 及完整测试。
 
@@ -104,7 +104,7 @@ web/ ──HTTP──▶ agent/api/ ──▶ agent/ 编排与业务流程
 ## 依赖和运行配置
 
 - Web/API：FastAPI、Uvicorn、Pydantic、python-multipart、httpx、python-dotenv。
-- 知识与检索：Chroma、rank-bm25、jieba、PyMuPDF、python-docx、PyYAML。
+- 知识与检索：Chroma、rank-bm25、jieba、PyMuPDF、python-docx。
 - 前端与测试：Streamlit、pytest。
 - 模型使用 DeepSeek 兼容聊天接口。缺少密钥时智能问答提示切换，旧版问答使用本地抽取。
 - 默认嵌入：512 维字符 bigram 哈希；默认重排：词面 token 覆盖与短语匹配。二者均不是语义模型。
@@ -128,7 +128,7 @@ web/ ──HTTP──▶ agent/api/ ──▶ agent/ 编排与业务流程
 ## 业务边界和既有约定
 
 - 回答只依据检索到的校园材料，不以模型常识补齐制度事实；依据不足时优先拒答或澄清。
-- 当前事项 YAML 和校园样例内容必须明确标示为示例或草稿。缺少正式资料的地点、电话、标准不得自行补全。
+- 向导默认空目录。测试事项仅在隔离夹具中注入。禁止将办理条件写入日志或数据库。校园样例内容必须标示为示例或草稿。缺少正式资料的地点、电话、标准不得自行补全。
 - 天气工具已接入 Open-Meteo；校历、电话和空教室工具当前没有确认数据源，接口返回 501。
 - 首版不做 OCR，不对接教务系统，不查询个人成绩或代选课程。
 - 文档、注释及用户可见文案使用中文。技术标识、协议名、库名、API 字段和代码符号保留原文。

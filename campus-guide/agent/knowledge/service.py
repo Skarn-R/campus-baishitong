@@ -7,6 +7,7 @@ from threading import RLock
 from typing import Any, BinaryIO
 
 import config
+from agent.knowledge import publication
 from agent.knowledge.indexing import IndexManager, get_setting, touch_corpus
 from agent.knowledge.ingestion import DraftIngestion, DraftMetadata, DraftReceipt
 from agent.knowledge.workers import TaskWorker
@@ -107,6 +108,7 @@ class KnowledgeService:
         data = task.payload
         with self.lock:
             with self.database.connection() as db:
+                publication.ensure_current(db, version_id, data, task.id)
                 version = versions.check_publication(
                     db, version_id, data["processing_id"], data["revision"], data.get("replaces"),
                     versions.business_date(), data.get("confirm_metadata", False),
@@ -115,12 +117,16 @@ class KnowledgeService:
             try:
                 prepared = self.index.prepare(rows, self.queue, task.id)
                 with self.database.connection(write=True) as db:
+                    publication.ensure_current(db, version_id, data, task.id)
                     versions.publish(db, version_id, data["processing_id"], data["revision"],
                                      data.get("replaces"), versions.business_date(), data.get("confirm_metadata", False))
                     if prepared:
                         self.index.select(db, prepared)
                     else:
                         touch_corpus(db)
+                    if data.get("batch_id"):
+                        db.execute("UPDATE publication_batch_items SET published_status=? WHERE task_id=?",
+                                   (versions.version(db, version_id)["status"], task.id))
                     self.queue.complete(db, task.id, "已通过索引校验并提交发布")
             except Exception:
                 # 首次发布跨日过期、取消或并发修改时，撤销仅属于该草稿的预写向量。

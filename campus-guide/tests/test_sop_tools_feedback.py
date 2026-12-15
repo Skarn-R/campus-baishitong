@@ -15,57 +15,47 @@ from agent.tools import weather
 client = TestClient(app)
 
 
-def test_sop_list_and_complete_card_flow() -> None:
-    matters = client.get("/api/matters").json()["matters"]
-    assert len(matters) == 3
-    start = client.post("/api/sop/start", json={"matter_id": "exam_deferment"})
-    assert start.status_code == 200
-    state = start.json()
-    assert state["current_slot"] == "course"
-    assert "不是学校正式规定" in state["draft_notice"]
+def _step(state, value="", action="answer"):
+    sid = state["session_id"]
+    return client.post(f"/api/sop/{sid}/step", headers={"X-Guide-Token": state["session_token"]},
+                       json={"session_id": sid, "value": value, "action": action,
+                             "step_id": state["current_slot"], "revision": state["revision"]})
 
-    for answer in ("高等数学", "2026-12-20", "因病"):
-        result = client.post(
-            f"/api/sop/{state['session_id']}/step",
-            json={"session_id": state["session_id"], "value": answer},
-        )
+
+def test_sop_list_and_collect(guide_catalog):
+    assert len(client.get("/api/matters").json()["matters"]) == 3
+    state = client.post("/api/sop/start", json={"matter_id": "exam_deferment"}).json()
+    assert state["current_slot"] == "course"
+    for answer in ("高等数学", "2026-12-20", "选修"):
+        previous = state
+        result = _step(state, answer)
         assert result.status_code == 200, result.text
         state = result.json()
-    assert state["done"] is True
-    assert len(state["checklist"]) == 2
-    assert state["status"] == "completed"
-    assert client.post(
-        f"/api/sop/{state['session_id']}/step",
-        json={"session_id": state["session_id"], "value": "another"},
-    ).status_code == 404
+        assert _step(previous, answer).status_code == 409
+    assert state["status"] == "ready" and state["generation_id"]
+    assert not state["done"] and not state["checklist"]
+    assert _step(state, "额外回答").status_code == 409
 
 
-def test_sop_back_restart_cancel_and_invalid_session() -> None:
+def test_sop_back_restart_cancel_and_invalid_session(guide_catalog):
     state = client.post("/api/sop/start", json={"matter_id": "travel_reimbursement"}).json()
-    sid = state["session_id"]
-    step = lambda value: client.post(f"/api/sop/{sid}/step", json={"session_id": sid, "value": value})
-    assert step("研究生").json()["current_slot"] == "travel_dates"
-    back = step("上一步").json()
+    assert _step({**state, "session_token": "wrong"}, "研究生").status_code == 404
+    step = _step(state, "研究生").json()
+    assert step["current_slot"] == "travel_dates"
+    back = _step(step, action="back").json()
     assert back["current_slot"] == "identity" and back["slots"] == {}
-    assert step("研究生").status_code == 200
-    restarted = step("重来").json()
+    restarted = _step(_step(back, "研究生").json(), action="restart").json()
     assert restarted["current_slot"] == "identity" and restarted["slots"] == {}
-    cancelled = step("取消").json()
-    assert cancelled["status"] == "cancelled"
-    assert client.post(f"/api/sop/{sid}/step", json={"session_id": sid, "value": "x"}).status_code == 404
-
-    mismatch = client.post(f"/api/sop/{sid}/step", json={"session_id": "wrong", "value": "x"})
-    assert mismatch.status_code == 400
+    assert _step(restarted, action="cancel").json()["status"] == "cancelled"
+    assert _step(restarted, "x").status_code == 404
+    assert client.post("/api/sop/other/step", json={"session_id": "wrong", "value": "x", "revision": 0}).status_code == 400
 
 
-def test_unknown_matter_and_empty_slot_are_rejected() -> None:
+def test_unknown_matter_and_empty_slot_are_rejected(guide_catalog):
     assert client.post("/api/sop/start", json={"matter_id": "fake"}).status_code == 404
     state = client.post("/api/sop/start", json={"matter_id": "campus_card"}).json()
-    result = client.post(
-        f"/api/sop/{state['session_id']}/step",
-        json={"session_id": state["session_id"], "value": " "},
-    )
-    assert result.status_code == 422
+    assert _step(state, " ").status_code == 422
+    assert _step(state, "13800000000").status_code == 422
 
 
 def test_weather_requires_explicit_city_and_unknown_tool() -> None:

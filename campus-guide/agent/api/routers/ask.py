@@ -217,6 +217,7 @@ async def _stream_events(
             if event == "final":
                 if control:
                     control.finished = True
+                    control.result_status = payload.result_status
                 if payload.citations:
                     yield sse("citations", [entry.model_dump() for entry in payload.citations])
                 exclude = {"model_attempts"} if payload.model_attempts is None else None

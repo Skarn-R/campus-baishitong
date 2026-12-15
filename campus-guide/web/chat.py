@@ -72,6 +72,8 @@ def chat_context(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
     turns = []
     budget = config.context_chars()
     active_id = None
+    pending = None
+    count = 0
     for message in reversed(messages):
         if message["role"] != "assistant":
             continue
@@ -85,13 +87,35 @@ def chat_context(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
             break
         if not turns and len(parts) == 1:
             active_id = parts[0].get("matter_id")
+            pending = parts[0].get("pending_field")
+            count = parts[0].get("clarification_count", 0)
         turns.append({"topic": topic, "query": result["query"]})
         budget -= size
         if len(turns) >= config.context_turns():
             break
     if not turns:
         return None
-    return {"active_topic": turns[0]["topic"], "active_matter_id": active_id, "recent_turns": turns[::-1]}
+    return {"active_topic": turns[0]["topic"], "active_matter_id": active_id, "recent_turns": turns[::-1],
+            "pending_field": pending, "clarification_count": count}
+
+
+def render_listing(section: dict[str, Any]) -> None:
+    st.text(section.get("summary", ""))
+    rows = []
+    for item in section["items"]:
+        row = {"项目": item["name"]}
+        for key, label in (("hours", "时间"), ("location", "地点")):
+            if item.get(key) is not None:
+                row[label] = item[key] or "未列明"
+        row["出处"] = f"[{item['citation']}]"
+        rows.append(row)
+    for start in range(0, len(rows), 10):
+        batch = rows[start:start + 10]
+        if not start:
+            st.table(batch)
+        else:
+            with st.expander(f"第 {start + 1} 至 {start + len(batch)} 项"):
+                st.table(batch)
 
 
 def render_sections(sections: list[dict[str, Any]], msg_idx: int, api_request: Callable) -> None:
@@ -103,7 +127,10 @@ def render_sections(sections: list[dict[str, Any]], msg_idx: int, api_request: C
             title = html.escape(topic)
             label = labels[section["status"]]
             st.markdown(f'<div class="cg-section">{title} · {label}</div>', unsafe_allow_html=True)
-            st.text(section["answer"])
+            if section.get("items"):
+                render_listing(section)
+            else:
+                st.text(section["answer"])
             if not section["guide_available"]:
                 continue
             matter_id = section["matter_id"]
@@ -112,5 +139,5 @@ def render_sections(sections: list[dict[str, Any]], msg_idx: int, api_request: C
             if previous.get("status") == "active" and previous["matter_id"] != matter_id:
                 if not st.checkbox(f"结束当前的{previous['matter_name']}向导并切换事项", key=key + "_confirm"):
                     continue
-            if st.button(f"进入{topic}向导（示例草稿）", key=key):
+            if st.button(f"进入{topic}向导", key=key):
                 start_guide(api_request, matter_id)

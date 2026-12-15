@@ -19,6 +19,8 @@ from agent.knowledge.service import KnowledgeService
 from agent.llm import load_llm_from_env
 from agent.logging_setup import setup_logging
 from agent.router import IntentRouter
+from agent.sop.engine import SOPEngine
+from agent.sop.repository import MatterRepository
 
 API_VERSION = "0.2.0"
 """对外声明的接口版本；健康检查与 OpenAPI 共用同一常量。"""
@@ -26,32 +28,17 @@ API_VERSION = "0.2.0"
 ROOT = Path(__file__).resolve().parents[2]
 """campus-guide 项目根目录。"""
 
-MATTERS_DIR = Path(__file__).resolve().parents[1] / "sop" / "matters"
-
 logger = setup_logging()
 
 
-def _sop_engine() -> Any:
-    """惰性创建办事向导引擎；YAML 只在首次使用时读取一次。"""
-    global _SOP_ENGINE
-    if _SOP_ENGINE is None:
-        from agent.sop.engine import SOPEngine
-
-        _SOP_ENGINE = SOPEngine(MATTERS_DIR)
-    return _SOP_ENGINE
+def sop_engine() -> SOPEngine:
+    """每轮使用同一份已发布目录，下一轮读取最新配置。"""
+    service = _KNOWLEDGE
+    return SOPEngine(MatterRepository(service.database).list() if service else [])
 
 
-_SOP_ENGINE: Any = None
-
-
-def sop_engine() -> Any:
-    """返回全局办事向导引擎。"""
-    return _sop_engine()
-
-
-def find_matter(query: str) -> Any:
-    """按问句匹配办事事项；无匹配返回 None。"""
-    return _sop_engine().find(query)
+def find_matter(query: str) -> dict | None:
+    return sop_engine().find(query)
 
 
 def log_event(level: int, event: str, **fields: Any) -> None:
@@ -95,7 +82,7 @@ def build_state() -> dict[str, Any]:
     llm = load_llm_from_env()
     return {
         "service": service,
-        "router": IntentRouter(llm),
+        "router": IntentRouter(llm, find_matter),
         "generator": AnswerGenerator(llm, ROOT / "prompts" / "system.txt"),
         "llm": llm,
     }

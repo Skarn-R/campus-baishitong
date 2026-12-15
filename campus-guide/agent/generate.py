@@ -373,10 +373,14 @@ class SectionLineParser:
 def smart_messages(
     generator: AnswerGenerator, query: str, hits: list[SearchHit], tasks: list[dict[str, object]],
 ) -> list[ChatMessage]:
+    from retrieval.document_view import clean
+
+    safe = [dict(h, text=clean(h["text"]), doc_title=clean(h["doc_title"]),
+                 section_path=clean(h["section_path"])) for h in hits]
     return [
         {"role": "system", "content": _SMART_PROMPT},
         {"role": "user", "content": json.dumps({
-            "question": query, "tasks": tasks, "materials": generator._materials(hits),
+            "question": query, "tasks": tasks, "materials": generator._materials(safe),
         }, ensure_ascii=False)},
     ]
 

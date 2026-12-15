@@ -32,13 +32,40 @@ def finish_stream(page):
     page.run()
 
 
+def test_structured_list_replay(monkeypatch, model, state):
+    from retrieval.expansion import Reader
+    from test_reading import documents
+
+    rows = documents()
+    state["service"].reader = Reader(rows)
+    state["service"].search = lambda *a, **kw: [dict(rows[1], score=1.0)]
+    model.plan = [{"topic": "站点开放时间", "intent": "enumeration",
+                   "search_queries": ["站点开放时间"], "requested_fields": ["time"]}]
+
+    def handle(request):
+        body = json.loads(request.content) if request.content else None
+        result = client.request(request.method, request.url.path, json=body)
+        return httpx.Response(result.status_code, content=result.content, headers=result.headers)
+
+    wire_http(monkeypatch, handle)
+    page = page_test()
+    page.chat_input[0].set_value("有哪些站点及开放时间").run()
+    finish_stream(page)
+    assert not page.exception and len(page.table[0].value) == 3
+    source = next(s for s in page.selectbox if s.label == "定位出处")
+    source.set_value(3).run()
+    assert any(b.label == "核对出处 [3]" for b in page.button)
+    assert len(model.calls) == 1
+
+
 def test_dual_mode_and_guide(monkeypatch, model):
     requests = []
 
     def handle(request):
         body = json.loads(request.content) if request.content else None
         requests.append((request.url.path, body))
-        result = client.request(request.method, request.url.path, json=body)
+        result = client.request(request.method, request.url.path, json=body,
+                                headers={"X-Guide-Token": request.headers.get("X-Guide-Token", "")})
         return httpx.Response(result.status_code, content=result.content, headers=result.headers)
 
     wire_http(monkeypatch, handle)
@@ -50,12 +77,25 @@ def test_dual_mode_and_guide(monkeypatch, model):
     page.button(key="compare_1").click().run()
     finish_stream(page)
     assert not page.exception
-    assert len(model.calls) == 1
+    assert len(model.calls) == 2
     assert page.session_state["messages"][-1]["content"]["result_status"] == "partial"
     page.button(key="guide_3_t1").click().run()
     assert page.session_state["guide_state"]["matter_id"] == "campus_card"
     assert page.session_state["page"] == "办事向导"
     assert not page.exception
+    model.lines = model.lines[:2]
+    next(item for item in page.text_input if item.label == "reported_lost").set_value("已挂失").run()
+    next(b for b in page.button if b.label == "提交并生成办理指南").click().run()
+    assert page.session_state["guide_stream"]._done.wait(5)
+    page.run()
+    assert not page.exception
+    assert page.session_state["guide_result"]["citations"][0]["chunk_id"] == "card1"
+    assert len(model.calls) == 3
+    assert any(b.label == "导出办理指南" for b in page.get("download_button"))
+    page.run()
+    assert len(model.calls) == 3
+    next(b for b in page.button if b.label == "修改信息").click().run()
+    assert page.session_state["guide_state"]["status"] == "active"
     page.button(key="nav_对话").click().run()
     assert len(page.session_state["messages"]) == 4
     page.chat_input[0].set_value("那个要多久").run()

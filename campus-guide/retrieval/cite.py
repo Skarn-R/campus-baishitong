@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterator
 from typing import NotRequired, TypedDict
 
+from retrieval.relations import compatible
 from retrieval.text import split_sentences, tokenize
 
 
@@ -71,7 +72,7 @@ def _consistent_scope(claim: str, source: str) -> bool:
 
 def _supporting_fragments(source: str) -> list[str]:
     # 不让同一块的其他条款给当前句补齐实体、否定词或金额。
-    return [part.strip() for part in re.split(r"[。！？；\n]", source) if part.strip()]
+    return [part.strip() for part in re.split(r"[。！？；;\n]", source) if part.strip()]
 
 
 def _chinese_number(match: re.Match[str]) -> str:
@@ -153,6 +154,8 @@ def _check(answer: str, citations: dict[int, str]) -> tuple[set[int], list[Citat
             source = _normalize(citations.get(index, ""))
             if not source:
                 reason = "引用编号无效"
+            elif not compatible(plain, citations[index]):
+                reason = "支撑不足(主体、门槛或结果不符)"
             elif not numbers.issubset(_numbers(source)):
                 reason = "支撑不足(数字不符)"
             else:

@@ -31,7 +31,13 @@ class DelayedModelStream(httpx.AsyncByteStream):
 def test_verified_sentence_heartbeat_cancel_and_disconnect(state, monkeypatch):
     monkeypatch.setenv("SSE_HEARTBEAT_INTERVAL", "0.5")
     closed = threading.Event()
-    transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=DelayedModelStream(closed)))
+    def respond(request):
+        if json.loads(request.content).get("stream"):
+            return httpx.Response(200, stream=DelayedModelStream(closed))
+        plan = {"tasks": [{"topic": "校园卡补办", "search_queries": ["补办校园卡"]}]}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(plan)}}]})
+
+    transport = httpx.MockTransport(respond)
     monkeypatch.setattr(smart_runtime, "open_async_pool", lambda: httpx.AsyncClient(transport=transport))
     model = DeepSeekClient("test-key", "https://model.example/v1", "test-model")
     state["llm"] = model
