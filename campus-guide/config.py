@@ -54,32 +54,28 @@ def ask_total_timeout() -> float:
     return min(600.0, max(1.0, _float("ASK_TOTAL_TIMEOUT", 60)))
 
 
-def smart_total_timeout() -> float:
-    return min(90.0, max(1.0, _float("SMART_TOTAL_TIMEOUT", 90)))
+def qa_total_timeout() -> float:
+    return min(600.0, max(1.0, _float("QA_TOTAL_TIMEOUT", 60)))
 
 
-def planner_timeout() -> float:
-    return min(ask_total_timeout(), max(0.1, _float("PLANNER_TIMEOUT", 12)))
+def qa_max_model_calls() -> int:
+    return min(8, max(1, _int("QA_MAX_MODEL_CALLS", 4)))
 
 
-def smart_max_tasks() -> int:
-    return min(10, max(1, _int("SMART_MAX_TASKS", 5)))
+def qa_max_evidence() -> int:
+    return min(100, max(1, _int("QA_MAX_EVIDENCE", 40)))
 
 
-def smart_max_queries() -> int:
-    return min(4, max(1, _int("SMART_MAX_QUERIES_PER_TASK", 2)))
-
-
-def smart_max_evidence() -> int:
-    return min(20, max(smart_max_tasks(), _int("SMART_MAX_EVIDENCE", 10)))
+def qa_force_answer_seconds() -> float:
+    return min(120.0, max(0.0, _float("QA_FORCE_ANSWER_SECONDS", 20)))
 
 
 def context_turns() -> int:
-    return min(6, max(1, _int("CHAT_CONTEXT_TURNS", 3)))
+    return min(6, max(1, _int("CHAT_CONTEXT_TURNS", 4)))
 
 
 def context_chars() -> int:
-    return min(3000, max(100, _int("CHAT_CONTEXT_MAX_CHARS", 1500)))
+    return min(3000, max(100, _int("CHAT_CONTEXT_MAX_CHARS", 3000)))
 
 
 def llm_max_concurrency() -> int:

@@ -9,9 +9,11 @@ from contextlib import aclosing
 from fastapi import APIRouter, Header, HTTPException, Request
 
 from agent.api.common import knowledge_service, sop_engine
-from agent.api.models import GuideAsk, GuideGenerate, MatterListResponse, SOPResponse, SOPStartRequest, SOPStepRequest
+from agent.api.models import GuideGenerate, MatterListResponse, SOPResponse, SOPStartRequest, SOPStepRequest
 from agent.api.routers.ask import AskStreamingResponse, _stream_events, _streams, check_ask_rate
+from agent.qa.engine import QAInput
 from agent.session import SessionState, session_store
+from agent.sop.generation import guide_input
 from agent.sop.repository import MatterRepository
 
 router = APIRouter(tags=["办事向导"])
@@ -89,7 +91,7 @@ def current(session_id: str, x_guide_token: str = Header("")) -> SOPResponse:
         raise HTTPException(404, "会话已结束或已过期") from exc
 
 
-async def _guide_stream(request: Request, state: SessionState, query: GuideAsk) -> AsyncGenerator[str, None]:
+async def _guide_stream(request: Request, state: SessionState, query: QAInput) -> AsyncGenerator[str, None]:
     loop = asyncio.get_running_loop()
     with _streams(request).track() as control:
         with session_store.lock:
@@ -119,9 +121,7 @@ async def generate(session_id: str, body: GuideGenerate, request: Request,
                 raise HTTPException(409, "已提交或尚未完成填写，请勿重复生成")
             check_ask_rate(request.client.host if request.client else "unknown")
             matter = state.matter
-            query = GuideAsk(query=matter.name, profile="smart", stream_mode="sentence", stream=True,
-                             progress=True, goal=matter.question_goal, keywords=matter.search_keywords,
-                             conditions={s.label: state.answers[s.id] for s in matter.steps if state.answers[s.id]})
+            query = guide_input(matter, state.answers)
             state.status = "generating"
     except KeyError as exc:
         raise HTTPException(404, "会话已结束或已过期") from exc

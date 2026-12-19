@@ -20,8 +20,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from theme import THEME_CSS  # noqa: E402
 from guide import monitor_guide, render_guide, stop_guide_stream  # noqa: E402
-from chat import MODES, chat_context, render_listing, render_mode_selector, render_search_results, render_sections  # noqa: E402
+from chat import (  # noqa: E402
+    MODES, STATUS_LABELS, chat_history, render_answer, render_guide_button,
+    render_mode_selector, render_search_results,
+)
 from chat_stream import ChatStream  # noqa: E402
+from answer_text import format_answer  # noqa: E402
 from campus import render_campus, render_campus_admin  # noqa: E402
 import config  # noqa: E402
 
@@ -113,79 +117,20 @@ def campus_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
     raise RuntimeError(f"校园内容请求失败（{status or '连接失败'}）：{detail}")
 
 
-def render_sources(citations: list[dict[str, Any]], message_key: str) -> None:
-    """按文件归并已通过校验的块，保留正文中的原始编号。"""
-    st.markdown(
-        '<div class="cg-source-panel"><div class="cg-source-heading">参考出处 '
-        '<span class="cg-source-meta">/ SOURCES</span></div>',
-        unsafe_allow_html=True,
-    )
-    groups: dict[str, list[dict[str, Any]]] = {}
-    for block in citations:
-        key = block.get("doc_id") or block.get("source_url") or block["doc_title"]
-        groups.setdefault(key, []).append(block)
-    for blocks in groups.values():
-        first = blocks[0]
-        indices = " ".join(f'[{b["idx"]}]' for b in blocks)
-        with st.expander(f'{first["doc_title"]} · {indices}', expanded=False):
-            if len(blocks) > 1:
-                selected = st.selectbox(
-                    "定位出处", [b["idx"] for b in blocks], format_func=lambda i: f"[{i}]",
-                    key=f"source_{message_key}_{first['idx']}",
-                )
-                blocks = [block for block in blocks if block["idx"] == selected]
-            for block in blocks:
-                page = f'第 {block["page"]} 页' if block.get("page") else "原文"
-                if block.get("page") and block.get("page_end") and block["page_end"] != block["page"]:
-                    page = f'第 {block["page"]}–{block["page_end"]} 页'
-                article = block.get("article_number")
-                if article:
-                    page += f" · {html.escape(article)}"
-                st.markdown(
-                    f'<div class="cg-source-meta">[{block["idx"]}] {page} · '
-                    f'{html.escape(block.get("section_path", ""))}</div>',
-                    unsafe_allow_html=True,
-                )
-                st.markdown(
-                    f'<blockquote class="cg-source-block">{html.escape(block["snippet"])}</blockquote>',
-                    unsafe_allow_html=True,
-                )
-                if st.button(f"核对出处 [{block['idx']}]", key=f"cite_{message_key}_{block['idx']}"):
-                    status, source = api_request("GET", f"/api/citations/{block['chunk_id']}")
-                    if status == 200:
-                        st.caption(source["source_status"])
-                        if source.get("snippet"):
-                            st.text(source["snippet"])
-                    elif status == 404:
-                        st.info("此出处目前不可查看。")
-                    else:
-                        st.warning("暂时无法查询出处状态。")
-            if first.get("source_url"):
-                st.caption(first["source_url"])
-    st.markdown('</div>', unsafe_allow_html=True)
-
-
 def _message_from_response(data: dict[str, Any]) -> dict[str, Any]:
-    """把 /api/ask 的响应转换成前端回答卡片使用的结构。"""
+    """把 /api/ask 的最终响应转换成历史消息结构。"""
     return {
-        "route": data.get("route", "qa"),
-        "msg_id": data.get("msg_id"),
-        "matter": data.get("matter"),
-        "confidence": data.get("confidence", {"level": "medium", "reason": "后端未返回置信度"}),
-        "answer": data.get("answer", ""),
-        "steps": data.get("steps", []),
-        "checklist": data.get("checklist", []),
-        "citations": data.get("citations", []),
-        "followups": data.get("followups", []),
-        "problems": data.get("problems", []),
-        "latency_ms": data.get("latency_ms", 0),
         "mode": "ai",
-        "generation_source": data.get("generation_source", "none"),
+        "msg_id": data.get("msg_id"),
+        "answer": data.get("answer", ""),
+        "citations": data.get("citations") or [],
         "result_status": data.get("result_status"),
-        "sections": data.get("sections", []),
-        "model_calls": data.get("model_calls", 0),
-        "model_attempts": data.get("model_attempts"),
-        "planner_source": data.get("planner_source"),
+        "confidence": data.get("confidence") or {},
+        "clarification": data.get("clarification"),
+        "followups": data.get("followups") or [],
+        "guide": data.get("guide"),
+        "problems": data.get("problems") or [],
+        "latency_ms": data.get("latency_ms", 0),
     }
 
 
@@ -219,13 +164,10 @@ def render_chat_stream() -> None:
     with st.chat_message("assistant"):
         render_assistant_identity()
         st.caption(f"{job.stage} · 已用时 {job.elapsed_ms() // 1000} 秒")
-        for part in job.sections.values():
-            if part.get("items"):
-                render_listing(part)
-            elif part["answer"]:
-                st.text(f"{part['topic']}：{part['answer']}")
-        if job.citations:
-            render_sources([job.citations[i] for i in sorted(job.citations)], "stream")
+        if job.answer:
+            st.markdown(format_answer(job.answer))
+        if job.clarification:
+            st.markdown(job.clarification.get("question", ""))
         controls = st.columns(2)
         if controls[0].button("停止回答", key="stop_chat_stream"):
             _stop_chat_stream(keep_answer=True)
@@ -239,7 +181,7 @@ def render_chat_stream() -> None:
 def run_pending_question(query: str, mode: str) -> None:
     if mode == "ai":
         st.session_state.chat_stream = ChatStream(
-            API_BASE_URL, query, chat_context(st.session_state.messages),
+            API_BASE_URL, query, chat_history(st.session_state.messages[:-1]),
         )
         return
     status, result = api_request("POST", "/api/search", json={"query": query})
@@ -304,104 +246,43 @@ def render_assistant_identity() -> None:
     )
 
 
-def render_answer_meta(message: dict[str, Any]) -> None:
-    """置信度、路由与耗时。"""
-    conf = message.get("confidence") or {}
-    level = conf.get("level", "medium")
-    level_label = {"high": "依据充分", "medium": "依据部分", "low": "没有把握"}.get(level, "依据部分")
-    route_label = {"qa": "知识问答", "procedure": "办事流程", "chitchat": "闲聊", "invalid": "不处理"}.get(
-        message.get("route", "qa"), "知识问答"
-    )
-    matter = message.get("matter")
-    matter_name = matter.get("name") if isinstance(matter, dict) else None
-    head = f"办事 · {matter_name}" if matter_name else route_label
-    latency = message.get("latency_ms") or 0
-    st.markdown(
-        f"""<div class="cg-meta"><span class="cg-badge {html.escape(level)}">{html.escape(level_label)}</span>
-        <span>{html.escape(head)}</span><span class="cg-muted">· {int(latency)} ms</span></div>""",
-        unsafe_allow_html=True,
-    )
-
-
-def render_answer(message: dict[str, Any], msg_idx: int, include_answer: bool = True) -> None:
-    """渲染一张档案式回答卡片：品牌头、正文、状态，右栏为出处。"""
+def render_ai_message(message: dict[str, Any], msg_idx: int) -> None:
+    """渲染一条智能问答回答：品牌头、状态、正文、来源、向导入口与反馈。"""
     render_assistant_identity()
-    source = message.get("generation_source")
-    label = {"llm": "DeepSeek 生成", "extractive": "本地原文抽取", "direct": "模型直答"}.get(source, "系统提示")
-    if any(part.get("items") for part in message.get("sections", [])) and source == "direct":
-        label = "原文清单"
-    if message.get("planner_source") == "llm":
-        label = "模型规划 · " + label
-    attempts = message.get("model_attempts")
-    requests = f" · 上游请求 {attempts} 次" if attempts is not None else ""
-    st.caption(f"{label} · 模型调用 {message.get('model_calls', 0)} 次{requests}")
-    citations = message.get("citations") or []
-    columns = st.columns([1.62, 1] if citations else [1], gap="large")
-    with columns[0]:
-        if message.get("result_status") in ("unavailable", "interrupted"):
-            st.warning(message["confidence"]["reason"])
+    status = message.get("result_status")
+    if status in ("unavailable", "interrupted"):
+        reason = (message.get("confidence") or {}).get("reason") or STATUS_LABELS[status]
+        st.warning(reason)
+        if status == "unavailable":
+            st.caption("可切换到资料检索，直接查看相关原文。")
+        if message.get("query"):
             st.button("重新尝试", key=f"retry_{msg_idx}", on_click=repeat_question,
                       args=(message["query"], "ai"))
-        if message.get("sections"):
-            render_sections(message["sections"], msg_idx, api_request)
-        elif include_answer:
-            st.text(message.get("answer", ""))
-        render_answer_meta(message)
-
-        steps = message.get("steps") or []
-        if steps:
-            st.markdown('<div class="cg-section">办理步骤 / STEPS</div>', unsafe_allow_html=True)
-            for i, step in enumerate(steps, 1):
-                st.markdown(f"**{i:02d}**　{step}")
-
-        checklist = message.get("checklist") or []
-        if checklist:
-            st.markdown('<div class="cg-section">材料清单 / CHECKLIST</div>', unsafe_allow_html=True)
-            for j, item in enumerate(checklist):
-                name = item.get("item", "") if isinstance(item, dict) else str(item)
-                where = item.get("where", "") if isinstance(item, dict) else ""
-                done = bool(item.get("done", False)) if isinstance(item, dict) else False
-                c1, c2 = st.columns([0.42, 0.58])
-                with c1:
-                    st.checkbox(name, value=done, key=f"chk_{msg_idx}_{j}")
-                with c2:
-                    if where:
-                        st.caption(where)
-
-        problems = message.get("problems") or []
-        if problems:
-            st.caption("有些内容未通过出处核验，已省略。可展开参考资料核对原文。")
-
-        followups = message.get("followups") or []
-        if followups:
-            st.markdown('<div class="cg-section">你可以接着问 / FOLLOW UP</div>', unsafe_allow_html=True)
-            for j, question in enumerate(followups):
-                st.button(question, key=f"fu_{msg_idx}_{j}", width="stretch",
-                          on_click=repeat_question, args=(question, "ai"))
-
-        msg_id = message.get("msg_id")
-        if msg_id:
-            st.caption("这条回答对你有帮助吗？")
-            vote_cols = st.columns([1, 1, 5])
-            feedback_key = f"feedback_{msg_id}"
-            if vote_cols[0].button("有帮助", key=f"up_{msg_id}"):
-                status, result = api_request("POST", "/api/feedback", json={"msg_id": msg_id, "rating": "up"})
-                st.session_state[feedback_key] = "已收到反馈" if status == 200 else f"提交失败：{result}"
-            if vote_cols[1].button("没帮助", key=f"down_{msg_id}"):
-                st.session_state[f"feedback_comment_for_{msg_id}"] = True
-            if st.session_state.get(f"feedback_comment_for_{msg_id}"):
-                comment = st.text_input("可选：告诉我们哪里需要改进", key=f"comment_{msg_id}", max_chars=1000)
-                if st.button("提交反馈", key=f"send_feedback_{msg_id}"):
-                    status, result = api_request(
-                        "POST", "/api/feedback", json={"msg_id": msg_id, "rating": "down", "comment": comment}
-                    )
-                    st.session_state[feedback_key] = "已收到反馈" if status == 200 else f"提交失败：{result}"
-                    st.session_state[f"feedback_comment_for_{msg_id}"] = False
-            if st.session_state.get(feedback_key):
-                st.caption(st.session_state[feedback_key])
-    if citations:
-        with columns[1]:
-            render_sources(citations, str(msg_idx))
+    picked = render_answer(message, msg_idx)
+    render_guide_button(message, msg_idx, api_request)
+    msg_id = message.get("msg_id")
+    if msg_id:
+        st.caption("这条回答对你有帮助吗？")
+        vote_cols = st.columns([1, 1, 5])
+        feedback_key = f"feedback_{msg_id}"
+        if vote_cols[0].button("有帮助", key=f"up_{msg_id}"):
+            status_code, result = api_request("POST", "/api/feedback", json={"msg_id": msg_id, "rating": "up"})
+            st.session_state[feedback_key] = "已收到反馈" if status_code == 200 else f"提交失败：{result}"
+        if vote_cols[1].button("没帮助", key=f"down_{msg_id}"):
+            st.session_state[f"feedback_comment_for_{msg_id}"] = True
+        if st.session_state.get(f"feedback_comment_for_{msg_id}"):
+            comment = st.text_input("可选：告诉我们哪里需要改进", key=f"comment_{msg_id}", max_chars=1000)
+            if st.button("提交反馈", key=f"send_feedback_{msg_id}"):
+                status_code, result = api_request(
+                    "POST", "/api/feedback", json={"msg_id": msg_id, "rating": "down", "comment": comment}
+                )
+                st.session_state[feedback_key] = "已收到反馈" if status_code == 200 else f"提交失败：{result}"
+                st.session_state[f"feedback_comment_for_{msg_id}"] = False
+        if st.session_state.get(feedback_key):
+            st.caption(st.session_state[feedback_key])
+    if picked:
+        submit_question(picked, "ai")
+        st.rerun()
 
 
 def render_chat() -> None:
@@ -449,7 +330,7 @@ def render_chat() -> None:
                     render_search_results(result)
                     other = "ai"
                 else:
-                    render_answer(result, idx)
+                    render_ai_message(result, idx)
                     other = "search"
                 if result.get("query"):
                     st.button(f"使用{MODES[other]}查看原问题", key=f"compare_{idx}",
@@ -688,10 +569,10 @@ def render_admin_notices() -> None:
 
 
 def render_admin_eval() -> None:
-    """管理后台 · 评测看板：按批次切换四个指标、三组对照与消融实验。"""
+    """管理后台 · 评测看板：按批次查看四个指标及资料检索与智能问答的对照。"""
     render_page_head(
         "ADMIN · EVALUATION", "评测看板",
-        "题库与知识库规模、检索消融对照与引用校验通过率。",
+        "题库与知识库规模、资料检索与智能问答对照及引用校验通过率。",
     )
     status, data = api_request("GET", "/api/eval/summary")
     if status != 200 or not isinstance(data, dict):
@@ -767,21 +648,19 @@ def render_admin_eval() -> None:
         )
 
     compare_rag = data.get("compare_rag") or []
-    full = next((item for item in compare_rag if item["mode"] == ""), None)
+    full = next((item for item in compare_rag if item["mode"] == "qa"), None)
     cols = st.columns(4)
     if full:
         cols[0].metric("答案正确率", f"{full['answer_correct_rate']:.1%}" if full.get("answer_questions") else "—")
         cols[1].metric("出处命中率", f"{full['cite_hit_rate']:.1%}")
         cols[2].metric("拒答正确率", f"{full['refuse_correct_rate']:.1%}" if full.get("refuse_questions") else "—")
         cols[3].metric("平均延迟", f"{full['avg_latency_ms']} ms")
-    _group_table("三组对照：有检索 / 无检索 / 无引用要求", compare_rag)
-    _group_table("三组对照：混合召回 / 仅BM25 / 仅向量", data.get("compare_recall") or [])
-    _group_table("消融实验", data.get("ablation") or [])
+    _group_table("资料检索 / 智能问答对照", compare_rag)
     run_id = data.get("run_id")
     detail = f"eval/results/{run_id}/per_question.csv" if run_id else "eval/results/per_question.csv"
     st.caption(
-        "答案达标需覆盖题库人工标注的全部原子要点；无引用要求组不计算引用校验通过率。"
-        f"请求错误与成功响应中的抽取式降级分开统计。本批逐题明细见 {detail}。"
+        "答案达标需覆盖题库人工标注的全部原子要点；资料检索组不生成回答，不计算答案正确率与引用校验通过率。"
+        f"本批逐题明细见 {detail}。"
     )
 
 
@@ -1175,7 +1054,7 @@ def main() -> None:
         render_chat()
     elif page == "办事向导":
         render_topbar("办事向导")
-        render_guide(api_request, render_sources, render_search_results)
+        render_guide(api_request, render_search_results)
         if st.session_state.get('guide_state'):
             monitor_guide(api_request)
     elif page in CAMPUS_PAGES:

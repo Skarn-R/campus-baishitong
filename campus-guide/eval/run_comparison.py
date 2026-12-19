@@ -18,16 +18,24 @@ import config
 from eval.scoring_v2 import score_question
 
 QUESTIONS = Path(__file__).with_name("comparison_questions.json")
-MODES = {"search": "资料检索", "legacy": "原有问答", "smart": "智能问答"}
+MODES = {"search": "资料检索", "qa": "智能问答"}
+
+
+def history_for(case: dict) -> list[dict]:
+    """追问题的前一轮主题转成一轮历史，历史只用于理解指代，事实仍由本轮检索取得。"""
+    topic = case.get("context")
+    if not topic:
+        return []
+    return [{"role": "user", "content": topic}, {"role": "assistant", "content": "好的，请继续提问。"}]
 
 
 def request(client: httpx.Client, case: dict, mode: str) -> dict:
     payload: dict = {"query": case["question"]}
-    if mode != "search":
-        payload.update(profile=mode, stream=True, progress=(mode == "smart"),
-                       stream_mode="sentence" if mode == "smart" else "section")
-    if mode == "smart" and case.get("context"):
-        payload["context"] = {"active_topic": case["context"]}
+    if mode == "qa":
+        payload.update(stream=True)
+        history = history_for(case)
+        if history:
+            payload["history"] = history
     start = time.monotonic()
     record = {"id": case["id"], "mode": mode, "first_ms": None, "first_progress_ms": None}
     try:
@@ -69,11 +77,10 @@ def score(case: dict, record: dict) -> dict:
         "id": case["id"], "category": case["category"], "question": case["question"], "mode": mode,
         "answer": body.get("answer", ""), "error": error, "latency_ms": record["latency_ms"],
         "first_ms": record["first_ms"], "model_calls": body.get("model_calls", 0),
-        "model_attempts": body.get("model_attempts"),
-        "source": body.get("generation_source", ""), "sources": "、".join(sorted(found)),
+        "model_attempts": body.get("model_attempts"), "tool_calls": len(body.get("tool_trace") or []),
+        "status": status or "", "sources": "、".join(sorted(found)),
         "first_progress_ms": record.get("first_progress_ms"),
-        **{name: body.get("timings_ms", {}).get(name) for name in
-           ("planning_ms", "retrieval_ms", "generation_ms", "verification_ms", "first_verified_ms")},
+        **{name: body.get("timings_ms", {}).get(name) for name in ("retrieval_ms", "first_delta_ms", "total_ms")},
         "coverage": len(expected & found) / len(expected) if expected and not error else None,
         "complete": None, "supported": None, "topics": None,
         "parts": 0, "parts_passed": 0, "sources_expected": 0, "sources_matched": 0,
@@ -82,13 +89,10 @@ def score(case: dict, record: dict) -> dict:
     if mode == "search" or error:
         return row
     result = score_question(case, body)
-    sections = body.get("sections", [])
     for spec, part in zip(case["parts"], result["parts"]):
         if spec.get("clarify"):
-            part["complete"] = any(
-                section["status"] == "clarify" and spec["topic"] in section["topic"]
-                for section in sections
-            ) or ("？" in part["text"] and "哪" in part["text"])
+            part["complete"] = status == "clarify" or bool(body.get("clarification")) or (
+                "？" in part["text"] and "哪" in part["text"])
         row["parts"] += 1
         row["parts_passed"] += int(part["complete"])
         if part["expected_titles"]:
@@ -110,13 +114,13 @@ def summarize(rows: list[dict]) -> dict:
     metrics = {"count": len(rows), "errors": len(rows) - len(valid),
                "passed": sum(r["complete"] is True for r in valid),
                "calls": sum(r["model_calls"] for r in rows),
-               "fallback": sum(r["source"] == "extractive" for r in rows),
+               "tools": sum(r["tool_calls"] for r in rows),
+               "refused": sum(r["status"] == "refused" for r in rows),
                "p95_ms": times[math.ceil(len(times) * .95) - 1] if times else None}
     attempts = [r["model_attempts"] for r in rows if r["model_attempts"] is not None]
     metrics["attempts"] = sum(attempts) if attempts else None
     for name in ("coverage", "complete", "supported", "topics", "latency_ms", "first_ms",
-                 "first_progress_ms", "planning_ms", "retrieval_ms", "generation_ms",
-                 "verification_ms", "first_verified_ms"):
+                 "first_progress_ms", "retrieval_ms", "first_delta_ms", "total_ms"):
         values = [r[name] for r in valid if r[name] is not None]
         metrics[name] = round(statistics.mean(values), 4) if values else None
     for name, passed, total in (("part_completion", "parts_passed", "parts"),
@@ -137,9 +141,9 @@ def report(path: Path, cases: list[dict]) -> None:
         writer.writeheader()
         writer.writerows(rows)
     summary = {}
-    lines = ["# 校园示例题同题对照", "", "每组使用相同题目。追问题给智能问答传入前一轮主题。", "",
-             "| 组别 | 题数 | 异常 | 抽取 | 达标 / 全部 | 目标文档覆盖 | 有效响应达标率 | 达标且出处匹配 | 平均毫秒 | P95 毫秒 | 模型调用 | 上游请求 |",
-             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    lines = ["# 校园示例题同题对照", "", "每组使用相同题目。追问题给智能问答带上一轮历史。", "",
+             "| 组别 | 题数 | 异常 | 拒答 | 达标 / 全部 | 目标文档覆盖 | 有效响应达标率 | 达标且出处匹配 | 平均毫秒 | P95 毫秒 | 模型调用 | 工具调用 | 上游请求 |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for mode, label in MODES.items():
         group = [r for r in rows if r["mode"] == mode]
         stats = summarize(group)
@@ -150,9 +154,9 @@ def report(path: Path, cases: list[dict]) -> None:
         rates = ["—" if stats[k] is None else f"{stats[k]:.1%}" for k in ("coverage", "complete", "supported")]
         passed = "—" if mode == "search" else f"{stats['passed']}/{len(group)}"
         attempts = stats["attempts"] if stats["attempts"] is not None else "—"
-        lines.append(f"| {label} | {len(group)} | {stats['errors']} | {stats['fallback']} | {passed} | "
-                     + " | ".join(rates) + f" | {stats['latency_ms']} | {stats['p95_ms']} | {stats['calls']} | {attempts} |")
-    lines.extend(["", "覆盖率按有标准来源的题计算。检索取正分候选文档，问答取实际引用。整题要求所有分项要点、拒答或澄清均达标。",
+        lines.append(f"| {label} | {len(group)} | {stats['errors']} | {stats['refused']} | {passed} | "
+                     + " | ".join(rates) + f" | {stats['latency_ms']} | {stats['p95_ms']} | {stats['calls']} | {stats['tools']} | {attempts} |")
+    lines.extend(["", "覆盖率按有标准来源的题计算。检索取正分候选文档，问答取实际引用。拒答列统计 result_status 为 refused 的题数。整题要求所有分项要点、拒答或澄清均达标。",
                   "异常含网络错误、模型不可用和中断，单列并排除出质量和耗时均值。模型调用按逻辑调用计。规则匹配可能漏计同义表达，请结合逐题明细复核。"])
     (path / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), "utf-8")
     (path / "report.md").write_text("\n".join(lines) + "\n", "utf-8")

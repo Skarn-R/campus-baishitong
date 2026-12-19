@@ -6,7 +6,9 @@ from collections.abc import Callable
 import streamlit as st
 
 import config
+from web.answer_text import format_answer
 from web.chat_stream import ChatStream
+from source_cards import render_source_cards
 
 
 def start_guide(api_request: Callable, matter_id: str) -> None:
@@ -121,7 +123,7 @@ def monitor_guide(api: Callable) -> None:
         st.rerun()
 
 
-def render_guide(api: Callable, sources: Callable, search_results: Callable) -> None:
+def render_guide(api: Callable, search_results: Callable) -> None:
     if error := st.session_state.pop("guide_error", None):
         st.warning(error)
     state = st.session_state.get("guide_state")
@@ -172,9 +174,9 @@ def render_guide(api: Callable, sources: Callable, search_results: Callable) -> 
         params = {k: state[k] for k in ("session_id", "session_token", "generation_id")}
         st.session_state.guide_stream = ChatStream(config.api_base_url(), state["matter_name"], None, guide=params)
     if st.session_state.get("guide_stream"):
-        _stream_progress(sources)
+        _stream_progress(api)
     else:
-        _result(api, state, sources, search_results)
+        _result(api, state, search_results)
 
 
 def stop_guide_stream() -> None:
@@ -185,7 +187,7 @@ def stop_guide_stream() -> None:
 
 
 @st.fragment(run_every=0.25)
-def _stream_progress(sources: Callable) -> None:
+def _stream_progress(api: Callable) -> None:
     job = st.session_state.get("guide_stream")
     if not job:
         return
@@ -196,30 +198,25 @@ def _stream_progress(sources: Callable) -> None:
     st.caption(f"{job.stage} · 已用时 {job.elapsed_ms() // 1000} 秒")
     for part in job.sections.values():
         if part["answer"]:
-            st.text(part["answer"])
+            st.markdown(format_answer(part["answer"]))
     if job.citations:
-        sources(list(job.citations.values()), "guide_stream")
+        render_source_cards(list(job.citations.values()), "guide_stream", lambda cid: api("GET", f"/api/citations/{cid}"))
     if st.button("停止生成", key="guide_stop"):
         stop_guide_stream()
         st.rerun()
 
 
-def _result(api: Callable, state: dict, sources: Callable, search_results: Callable) -> None:
+def _result(api: Callable, state: dict, search_results: Callable) -> None:
     result = st.session_state.get("guide_result") or {}
     if result.get("result_status") in ("interrupted", "unavailable", "partial"):
         st.warning("办理指南尚不完整，可修改信息、重新生成或手动查看相关资料。")
-    if not result.get("sections"):
-        st.text(result.get("answer") or "未收到完整结果，请重新生成。")
-    for section in result.get("sections", []):
-        if section["status"] == "conflict":
-            st.warning("资料存在差异，请向主管部门核实。")
-        st.text(section["answer"])
+    st.markdown(format_answer(result.get("answer") or "") or "未收到完整结果，请重新生成。")
     citations = result.get("citations", [])
     if citations:
-        sources(citations, "guide")
+        render_source_cards(citations, "guide", lambda cid: api("GET", f"/api/citations/{cid}"))
         lines = [state["matter_name"], "办理指南 · " + (
             "已核验" if result["result_status"] == "answered" else "内容不完整，请核对原文")]
-        lines.extend(part["answer"] for part in result["sections"] if part.get("citation_indices") or part.get("answer"))
+        lines.append(result.get("answer", ""))
         lines.append("参考出处")
         for item in citations:
             page = f"第 {item['page']} 页" if item.get("page") else ""

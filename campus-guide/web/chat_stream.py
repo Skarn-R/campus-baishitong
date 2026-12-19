@@ -16,14 +16,17 @@ import config
 
 
 class ChatStream:
-    def __init__(self, base_url: str, query: str, context: dict[str, Any] | None, *,
+    def __init__(self, base_url: str, query: str, history: list[dict[str, Any]] | None, *,
                  guide: dict[str, str] | None = None) -> None:
         self.query = query
         self._guide = guide
         self.started = time.monotonic()
         self.stage = "正在连接问答服务"
-        self.sections: dict[str, dict[str, Any]] = {}
+        self.answer = ""
         self.citations: dict[int, dict[str, Any]] = {}
+        self.unverified: list[dict[str, str]] = []
+        self.clarification: dict[str, Any] | None = None
+        self.msg_id = ""
         self.final: dict[str, Any] | None = None
         self.error: str | None = None
         self._network_error: str | None = None
@@ -31,7 +34,7 @@ class ChatStream:
         self._events: Queue[tuple[str, dict[str, Any]]] = Queue(maxsize=32)
         self._stop = Future[None]()
         self._done = Event()
-        self._thread = Thread(target=self._run, args=(base_url, context), daemon=True, name="chat-stream")
+        self._thread = Thread(target=self._run, args=(base_url, history), daemon=True, name="chat-stream")
         self._thread.start()
 
     def stop(self) -> None:
@@ -41,9 +44,9 @@ class ChatStream:
     def elapsed_ms(self) -> int:
         return round((time.monotonic() - self.started) * 1000)
 
-    def _run(self, base_url: str, context: dict[str, Any] | None) -> None:
+    def _run(self, base_url: str, history: list[dict[str, Any]] | None) -> None:
         try:
-            asyncio.run(self._listen(base_url, context))
+            asyncio.run(self._listen(base_url, history))
         finally:
             self._done.set()
 
@@ -55,13 +58,12 @@ class ChatStream:
             except Full:
                 await asyncio.sleep(0.05)
 
-    async def _listen(self, base_url: str, context: dict[str, Any] | None) -> None:
+    async def _listen(self, base_url: str, history: list[dict[str, Any]] | None) -> None:
         if self._stop.done():
             return
         token: str | None = None
         request_id: str | None = None
-        body = {"query": self.query, "profile": "smart", "stream": True,
-                "progress": True, "structured": True, "stream_mode": "sentence", "context": context}
+        body = {"query": self.query, "history": history or [], "stream": True}
         path = "/api/ask"
         headers = {}
         if self._guide:
@@ -86,7 +88,8 @@ class ChatStream:
                                 continue
                             if event == "meta":
                                 token, request_id = data.get("cancel_token"), data.get("request_id")
-                            elif event not in ("citations", "heartbeat"):
+                                self.msg_id = data.get("msg_id") or ""
+                            elif event != "heartbeat":
                                 await self._put(event, data)
                             if event in ("final", "error", "cancelled"):
                                 return
@@ -94,7 +97,7 @@ class ChatStream:
             read_task = asyncio.create_task(read())
             stop_task = asyncio.wrap_future(self._stop)
             try:
-                budget = config.ask_total_timeout() if self._guide else config.smart_total_timeout()
+                budget = config.ask_total_timeout() if self._guide else config.qa_total_timeout()
                 async with asyncio.timeout(budget + 5):
                     completed, _ = await asyncio.wait((read_task, stop_task), return_when=asyncio.FIRST_COMPLETED)
                     if stop_task in completed and not read_task.done() and token and request_id:
@@ -120,36 +123,33 @@ class ChatStream:
                     self.error = self._network_error
                 return done
             if event == "progress":
-                self.stage = data["message"]
+                self.stage = data.get("message") or self.stage
             elif event == "retry":
-                self.stage = f"模型连接中断，准备第 {data['attempt']} 次尝试"
-            elif event == "tasks":
-                for task in data["tasks"]:
-                    self.sections[task["task_id"]] = {
-                        **task, "answer": "", "status": "interrupted", "guide_available": False,
-                    }
+                attempt = data.get("attempt")
+                self.stage = f"模型连接中断，准备第 {attempt} 次尝试" if attempt else "模型连接中断，正在重试"
             elif event == "delta" and data.get("seq", 0) > self._sequence:
                 self._sequence = data["seq"]
-                self.sections[data["task_id"]]["answer"] += data["text"]
-                self.citations.update((entry["idx"], entry) for entry in data["citations"])
-            elif event == "table_start":
-                self.sections[data["task_id"]].update(answer=data["summary"], summary=data["summary"], items=[])
-            elif event == "table_row":
-                part = self.sections[data["task_id"]]
-                part["items"].append(data["row"])
-                citation = data["citation"]
-                self.citations[citation["idx"]] = citation
-            elif event == "section_done":
-                self.sections[data["task_id"]] = data
+                text = data.get("text") or ""
+                self.answer += text
+                if data.get("verified") is False:
+                    self.unverified.append({"text": text, "note": data.get("note") or ""})
+                for entry in data.get("citations") or []:
+                    self.citations[entry["idx"]] = entry
+            elif event == "clarification":
+                self.clarification = {"question": data.get("question", ""), "options": data.get("options") or []}
             elif event == "final":
                 self.final = data
             elif event in ("error", "cancelled"):
                 self.error = data.get("detail", "已停止回答。")
 
     def partial(self, reason: str) -> dict[str, Any]:
+        """中断时用已收到内容构造与 AskResponse 同形的结果。"""
         return {
-            "answer": reason, "confidence": {"level": "low", "reason": reason},
-            "sections": [part for part in self.sections.values() if part["answer"]],
+            "msg_id": self.msg_id, "answer": self.answer or reason,
             "citations": [self.citations[index] for index in sorted(self.citations)],
-            "result_status": "interrupted", "latency_ms": self.elapsed_ms(),
+            "result_status": "interrupted",
+            "confidence": {"level": "low", "reason": reason},
+            "clarification": self.clarification, "followups": [], "guide": None,
+            "problems": [{"sentence": item["text"], "reason": item["note"]} for item in self.unverified],
+            "latency_ms": self.elapsed_ms(),
         }

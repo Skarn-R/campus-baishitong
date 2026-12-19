@@ -15,7 +15,6 @@ from kb import notices, versions
 from kb.database import KnowledgeDatabase
 from kb.repositories import PUBLIC_EFFECTIVE_DATE, STATUS_LABELS, list_versions, live_ids, processing_chunks, public_chunks
 from kb.tasks import KnowledgeTask, enqueue
-from retrieval.cite import CitationProblem, verify_citations
 from retrieval.hybrid import HybridRetriever, SearchHit
 from retrieval.rerank import LocalOverlapReranker
 from retrieval.service import RetrievalService
@@ -286,7 +285,3 @@ class KnowledgeService:
         results = self.retrieval().search(query, top_k, filters, mode)
         valid = self.live([item["chunk_id"] for item in results])
         return [item for item in results if item["chunk_id"] in valid]
-
-    def verify(self, answer: str, citations: dict[int, str]) -> list[CitationProblem]:
-        """兼容问答与检索服务共用同一套引用核验规则。"""
-        return verify_citations(answer, citations)

@@ -1,6 +1,6 @@
 """专项题入口：python -m eval.run_special [--limit 2] [--out 结果目录]。
 
-仅从 JSON 读取题目，通过 HTTP 调问答。每题的一次响应分别按旧口径和专项规则评分。
+仅从 JSON 读取题目，通过 HTTP 调问答。每题的一次响应分别按简易口径和专项规则评分。
 """
 from __future__ import annotations
 
@@ -19,19 +19,19 @@ from eval.scoring_v2 import score_question, summarize
 
 HERE = Path(__file__).resolve().parent
 LABELS = {
-    "legacy_answer": "旧版：整题要点达标率",
-    "answer_correct": "新版：整题可答部分达标率",
-    "legacy_refusal": "旧版：纯拒答题正确率",
-    "pure_refusal": "新版：纯拒答题正确率",
-    "point_coverage": "新版：子项内要点覆盖率",
-    "answer_complete": "新版：整题答复达标率（含拒答）",
-    "subquestion_completion": "新版：复合题子项完成率",
-    "refusal_accuracy": "新版：应拒答子项正确率",
-    "false_refusal": "新版：有依据子项误拒率（越低越好）",
-    "partial_refusal": "新版：混合题答复和来源均达标率",
-    "multi_source_coverage": "新版：多来源文档覆盖率",
-    "multi_source_complete": "新版：多来源题出处完全匹配率",
-    "fully_supported": "新版：整题答复和来源均达标率",
+    "simple_answer": "简易口径：整题要点达标率",
+    "answer_correct": "专项口径：整题可答部分达标率",
+    "simple_refusal": "简易口径：纯拒答题正确率",
+    "pure_refusal": "专项口径：纯拒答题正确率",
+    "point_coverage": "专项口径：子项内要点覆盖率",
+    "answer_complete": "专项口径：整题答复达标率（含拒答）",
+    "subquestion_completion": "专项口径：复合题子项完成率",
+    "refusal_accuracy": "专项口径：应拒答子项正确率",
+    "false_refusal": "专项口径：有依据子项误拒率（越低越好）",
+    "partial_refusal": "专项口径：混合题答复和来源均达标率",
+    "multi_source_coverage": "专项口径：多来源文档覆盖率",
+    "multi_source_complete": "专项口径：多来源题出处完全匹配率",
+    "fully_supported": "专项口径：整题答复和来源均达标率",
 }
 
 
@@ -80,18 +80,18 @@ def load_questions(path: Path) -> list[dict]:
 
 def compare(question: dict, body: dict) -> dict:
     row = score_question(question, body)
-    # 旧口径不识别备选同义词，也不区分子问题。每组第一个表述作为旧版标准要点。
+    # 简易口径不识别备选同义词，也不区分子问题。每组第一个表述作为简易口径的标准要点。
     points = '|'.join(group[0] for p in question["parts"] for group in p["points"])
     hit, required, _ = answer_point_coverage(points, body["answer"])
-    row["legacy"] = {"points_covered": hit, "points_required": required, "refused": _is_refused(body)}
+    row["simple"] = {"points_covered": hit, "points_required": required, "refused": _is_refused(body)}
     row["citations"] = [{"idx": c["idx"], "doc_title": c["doc_title"]} for c in body.get("citations", [])]
     return row
 
 
 def comparison_summary(rows: list[dict]) -> dict:
     stats = summarize(rows)
-    valid = [r["legacy"] for r in rows if not r.get("error")]
-    for name, needs_points in (("legacy_answer", True), ("legacy_refusal", False)):
+    valid = [r["simple"] for r in rows if not r.get("error")]
+    for name, needs_points in (("simple_answer", True), ("simple_refusal", False)):
         group = [v for v in valid if bool(v["points_required"]) == needs_points]
         hit = sum(v["points_covered"] == v["points_required"] if needs_points else v["refused"] for v in group)
         stats[name] = {"passed": hit, "total": len(group), "rate": round(hit / len(group), 4) if group else None}
@@ -100,11 +100,11 @@ def comparison_summary(rows: list[dict]) -> dict:
 
 def report(meta: dict, stats: dict, rows: list[dict]) -> str:
     lines = [
-        "# 问答专项评测：同一响应，两种口径", "",
-        f"{meta['finished_at']} · 共 {len(rows)} 题，失败 {stats['errors']}，抽取式降级 {stats['degraded']}。",
-        "示例题仅用于回归诊断，不与 30 题基线合并。错误不入分母，降级保留并标记。",
-        "旧版把各别名组首项合并为整题要点，纯拒答题按固定话术计分；混合题在旧版只计可答要点。",
-        "新版按主题词定位子项，在各自片段匹配数字和同义词；应拒答项需明确表示缺依据且不含禁答信息。",
+        "# 问答专项评测：同一响应，简易与专项两种口径", "",
+        f"{meta['finished_at']} · 共 {len(rows)} 题，失败 {stats['errors']}，模型不可用 {stats['degraded']}。",
+        "示例题仅用于回归诊断，不与 30 题基线合并。错误不入分母，模型不可用保留并标记。",
+        "简易口径把各别名组首项合并为整题要点，纯拒答题按“没查到”话术或 refused 状态计分；混合题只计可答要点。",
+        "专项口径按主题词定位子项，在各自片段匹配数字和同义词；应拒答项需明确表示缺依据且不含禁答信息。",
         "多来源按题内预期标题去重，需在对应子项引用返回的编号。完全匹配另要求没有多余标题。",
         "规则不能替代人工语义判断；省略主题、倒装和否定表述需结合明细复核。", "",
         "| 指标 | 计数 | 比例 |", "|---|---:|---:|",
@@ -119,9 +119,9 @@ def report(meta: dict, stats: dict, rows: list[dict]) -> str:
         if row.get("error"):
             lines.append(f"请求失败：{row['error']}\n")
             continue
-        old = row["legacy"]
-        lines.append(f"旧版要点 {old['points_covered']}/{old['points_required']}，拒答：{'是' if old['refused'] else '否'}。"
-                     f"新版出处：{'匹配' if row['sources_complete'] else '不匹配'}。来源：{row['generation_source']}。")
+        old = row["simple"]
+        lines.append(f"简易要点 {old['points_covered']}/{old['points_required']}，拒答：{'是' if old['refused'] else '否'}。"
+                     f"专项出处：{'匹配' if row['sources_complete'] else '不匹配'}。状态：{row['result_status']}。")
         for p in row["parts"]:
             issues = []
             if p["expect_refuse"] != p["refused"]:
@@ -162,12 +162,12 @@ def main(argv: list[str] | None = None) -> int:
         for i, q in enumerate(questions):
             if i:
                 time.sleep(args.sleep)
-            body = _ask(client, base, q["question"], None, retries=args.retries)
+            body = _ask(client, base, q["question"], "qa", retries=args.retries)
             if body.get("error") or not isinstance(body.get("answer"), str) or not body["answer"].strip():
                 row = {"id": q["id"], "question": q["question"], "error": body.get("error") or "缺少回答"}
             else:
                 row = compare(q, body)
-            row.update(generation_source=body.get("generation_source", "未知"), degraded=body.get("degraded", False),
+            row.update(result_status=body.get("result_status", "未知"), degraded=body.get("degraded", False),
                        latency_ms=body.get("latency_ms"), retries_attempted=body.get("retries_attempted", 0))
             rows.append(row)
     meta = {"started_at": started.isoformat(), "finished_at": datetime.now().isoformat(), "api_base": base,
@@ -177,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
         (out / filename).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     path = out / "special_report.md"
     path.write_text(report(meta, stats, rows), encoding="utf-8")
-    print(f"专项评测 {len(rows)} 题，失败 {stats['errors']}，降级 {stats['degraded']}。报告：{path}")
+    print(f"专项评测 {len(rows)} 题，失败 {stats['errors']}，模型不可用 {stats['degraded']}。报告：{path}")
     return int(bool(stats["errors"]))
 
 

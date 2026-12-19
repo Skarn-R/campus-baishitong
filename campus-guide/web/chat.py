@@ -9,7 +9,9 @@ from typing import Any
 import streamlit as st
 
 import config
+from answer_text import format_answer
 from guide import start_guide
+from source_cards import render_source_cards
 
 MODES = {"ai": "AI 智能问答", "search": "资料检索"}
 
@@ -68,76 +70,78 @@ def render_search_results(message: dict[str, Any]) -> None:
                 st.link_button("打开原始资料", url)
 
 
-def chat_context(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
-    turns = []
+STATUS_LABELS = {
+    "answered": "有依据", "partial": "部分需核对", "clarify": "待补充",
+    "refused": "未查到", "unavailable": "服务不可用", "interrupted": "回答中断",
+}
+
+
+def chat_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """取最近的智能问答轮次，按时间顺序返回 {role, content, status}。资料检索消息跳过。"""
+    turns_left = config.context_turns()
     budget = config.context_chars()
-    active_id = None
-    pending = None
-    count = 0
+    kept: list[dict[str, Any]] = []
+    turns = 0
     for message in reversed(messages):
-        if message["role"] != "assistant":
-            continue
-        result = message["content"]
-        parts = result.get("sections", [])
-        if not parts or result.get("result_status") in ("unavailable", "interrupted"):
-            continue
-        topic = "、".join(part["topic"] for part in parts)[:320]
-        size = len(topic) + len(result["query"])
-        if size > budget:
-            break
-        if not turns and len(parts) == 1:
-            active_id = parts[0].get("matter_id")
-            pending = parts[0].get("pending_field")
-            count = parts[0].get("clarification_count", 0)
-        turns.append({"topic": topic, "query": result["query"]})
-        budget -= size
-        if len(turns) >= config.context_turns():
-            break
-    if not turns:
-        return None
-    return {"active_topic": turns[0]["topic"], "active_matter_id": active_id, "recent_turns": turns[::-1],
-            "pending_field": pending, "clarification_count": count}
-
-
-def render_listing(section: dict[str, Any]) -> None:
-    st.text(section.get("summary", ""))
-    rows = []
-    for item in section["items"]:
-        row = {"项目": item["name"]}
-        for key, label in (("hours", "时间"), ("location", "地点")):
-            if item.get(key) is not None:
-                row[label] = item[key] or "未列明"
-        row["出处"] = f"[{item['citation']}]"
-        rows.append(row)
-    for start in range(0, len(rows), 10):
-        batch = rows[start:start + 10]
-        if not start:
-            st.table(batch)
-        else:
-            with st.expander(f"第 {start + 1} 至 {start + len(batch)} 项"):
-                st.table(batch)
-
-
-def render_sections(sections: list[dict[str, Any]], msg_idx: int, api_request: Callable) -> None:
-    labels = {"answered": "有依据", "partial": "部分有依据", "refused": "资料不足",
-              "clarify": "待补充", "interrupted": "回答中断", "conflict": "材料有差异"}
-    for section in sections:
-        with st.container(border=True):
-            topic = section["topic"]
-            title = html.escape(topic)
-            label = labels[section["status"]]
-            st.markdown(f'<div class="cg-section">{title} · {label}</div>', unsafe_allow_html=True)
-            if section.get("items"):
-                render_listing(section)
-            else:
-                st.text(section["answer"])
-            if not section["guide_available"]:
+        content = message["content"]
+        if message["role"] == "user":
+            if message.get("mode", "ai") != "ai":
                 continue
-            matter_id = section["matter_id"]
-            key = f"guide_{msg_idx}_{section['task_id']}"
-            previous = st.session_state.get("guide_state") or {}
-            if previous.get("status") == "active" and previous["matter_id"] != matter_id:
-                if not st.checkbox(f"结束当前的{previous['matter_name']}向导并切换事项", key=key + "_confirm"):
-                    continue
-            if st.button(f"进入{topic}向导", key=key):
-                start_guide(api_request, matter_id)
+            item = {"role": "user", "content": str(content), "status": None}
+            turns += 1
+        else:
+            if not isinstance(content, dict) or content.get("mode") == "search":
+                continue
+            item = {"role": "assistant", "content": content.get("answer") or "",
+                    "status": content.get("result_status")}
+        if len(item["content"]) > budget:
+            break
+        budget -= len(item["content"])
+        kept.append(item)
+        if turns >= turns_left:
+            break
+    kept.reverse()
+    while kept and kept[0]["role"] == "assistant":
+        kept.pop(0)
+    return kept
+
+
+def render_answer(result: dict[str, Any], msg_idx: int) -> str | None:
+    """渲染一条回答。用户点击澄清选项或追问按钮时返回该文本。"""
+    picked: str | None = None
+    status = result.get("result_status")
+    if status in STATUS_LABELS:
+        st.caption(STATUS_LABELS[status])
+    answer = result.get("answer") or ""
+    clarification = result.get("clarification")
+    question = (clarification or {}).get("question", "").strip()
+    if question and question in answer:
+        question = ""  # 澄清问题已在回答正文中，避免重复显示
+    st.markdown(format_answer(answer))
+    citations = result.get("citations") or []
+    if citations:
+        render_source_cards(citations, f"chat_{msg_idx}")
+    if clarification:
+        if question:
+            st.markdown(question)
+        for n, option in enumerate(clarification.get("options") or []):
+            if st.button(option, key=f"clarify_{msg_idx}_{n}"):
+                picked = option
+    for n, text in enumerate(result.get("followups") or []):
+        if st.button(text, key=f"followup_{msg_idx}_{n}"):
+            picked = text
+    return picked
+
+
+def render_guide_button(result: dict[str, Any], msg_idx: int, api_request: Callable) -> None:
+    guide = result.get("guide")
+    if not guide:
+        return
+    matter_id, name = guide["matter_id"], guide.get("name") or "办事"
+    key = f"guide_{msg_idx}_{matter_id}"
+    previous = st.session_state.get("guide_state") or {}
+    if previous.get("status") == "active" and previous["matter_id"] != matter_id:
+        if not st.checkbox(f"结束当前的{previous['matter_name']}向导并切换事项", key=key + "_confirm"):
+            return
+    if st.button(f"进入{name}向导", key=key):
+        start_guide(api_request, matter_id)

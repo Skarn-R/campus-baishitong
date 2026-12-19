@@ -1,88 +1,115 @@
-"""通过本地 Uvicorn 验证逐句时序和取消传播。"""
-import asyncio
+"""问答接口：JSON、SSE 事件顺序、取消与异常收尾（假模型 + TestClient）。"""
 import json
-import socket
-import threading
-import time
+from types import SimpleNamespace
 
-import httpx
-import uvicorn
+import pytest
+from fastapi.testclient import TestClient
 
 import agent.api as api
-from agent.api import smart_runtime
-from agent.llm import DeepSeekClient
-from test_chat_modes import state
+from agent.api.routers import ask
+from test_qa_engine import ANSWER, FakeLLM, FakeService, search_call
+
+client = TestClient(api.app)
 
 
-class DelayedModelStream(httpx.AsyncByteStream):
-    def __init__(self, closed):
-        self.closed = closed
-
-    async def __aiter__(self):
-        content = "<t1>补办校园卡须本人携带身份证原件到卡务中心办理[1]。"
-        payload = {"choices": [{"delta": {"content": content}}]}
-        yield f"data: {json.dumps(payload)}\n\n".encode()
-        await asyncio.sleep(30)
-
-    async def aclose(self):
-        self.closed.set()
+@pytest.fixture
+def env(monkeypatch):
+    """注入假状态；返回可替换脚本的容器。"""
+    data = {"llm": FakeLLM([[search_call()], ANSWER]), "service": FakeService(), "chunks": []}
+    monkeypatch.setattr(api, "get_state", lambda: data)
+    monkeypatch.setattr(ask, "_ASK_BUCKETS", {})
+    return data
 
 
-def test_verified_sentence_heartbeat_cancel_and_disconnect(state, monkeypatch):
-    monkeypatch.setenv("SSE_HEARTBEAT_INTERVAL", "0.5")
-    closed = threading.Event()
-    def respond(request):
-        if json.loads(request.content).get("stream"):
-            return httpx.Response(200, stream=DelayedModelStream(closed))
-        plan = {"tasks": [{"topic": "校园卡补办", "search_queries": ["补办校园卡"]}]}
-        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(plan)}}]})
+def sse_events(response):
+    events, name = [], ""
+    for line in response.iter_lines():
+        if line.startswith("event: "):
+            name = line[7:]
+        elif line.startswith("data: "):
+            events.append((name, json.loads(line[6:])))
+    return events
 
-    transport = httpx.MockTransport(respond)
-    monkeypatch.setattr(smart_runtime, "open_async_pool", lambda: httpx.AsyncClient(transport=transport))
-    model = DeepSeekClient("test-key", "https://model.example/v1", "test-model")
-    state["llm"] = model
-    with socket.socket() as listener, httpx.Client(timeout=4, trust_env=False) as client:
-        listener.bind(("127.0.0.1", 0))
-        base = f"http://127.0.0.1:{listener.getsockname()[1]}"
-        server = uvicorn.Server(uvicorn.Config(api.app, log_level="error", access_log=False))
-        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-        thread.start()
-        try:
-            deadline = time.monotonic() + 4
-            while not server.started and thread.is_alive() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert server.started
-            body = {"query": "补办校园卡", "stream": True, "profile": "smart",
-                    "progress": True, "stream_mode": "sentence"}
-            for explicit_cancel in (True, False):
-                closed.clear()
-                with client.stream("POST", base + "/api/ask", json=body) as response:
-                    response.raise_for_status()
-                    iterator = response.iter_lines()
-                    seen = []
-                    for line in iterator:
-                        if line.startswith("event: "):
-                            event = line[7:]
-                            seen.append(event)
-                        elif line.startswith("data: "):
-                            data = json.loads(line[6:])
-                            if event == "meta":
-                                meta = data
-                            elif event == "delta":
-                                assert data["seq"] == 1
-                                assert data["citations"][0]["chunk_id"] == "card1"
-                            elif event == "heartbeat":
-                                break
-                    assert "delta" in seen and "final" not in seen and not closed.is_set()
-                    if explicit_cancel:
-                        path = base + f"/api/ask/{meta['request_id']}/cancel"
-                        assert client.post(path, json={"token": "x" * 40}).status_code == 404
-                        assert client.post(path, json={"token": meta["cancel_token"]}).json() == {"status": "cancelling"}
-                        assert "event: cancelled" in list(iterator)
-                        assert client.post(path, json={"token": meta["cancel_token"]}).json() == {"status": "cancelling"}
-                assert closed.wait(2)
-        finally:
-            server.should_exit = True
-            thread.join(timeout=5)
-            model.close()
-        assert not thread.is_alive()
+
+def test_json_response_fields(env):
+    # 旧字段 profile / ablation 等被忽略，请求仍正常
+    body = {"query": "补办校园卡多少钱", "profile": "smart", "ablation": "no_cite", "stream_mode": "sentence"}
+    response = client.post("/api/ask", json=body)
+    assert response.status_code == 200
+    data = response.json()
+    assert set(data) == {
+        "msg_id", "route", "answer", "citations", "result_status", "confidence", "clarification", "followups",
+        "guide", "problems", "model_calls", "model_attempts", "tool_trace", "timings_ms", "latency_ms",
+    }
+    assert data["route"] == "qa" and data["result_status"] == "answered"
+    assert data["citations"][0]["idx"] == 1 and "20 元" in data["answer"]
+    assert data["followups"] == ["丢失后如何挂失", "在哪里办理"]
+    assert data["model_calls"] == 2 and data["tool_trace"][0]["tool"] == "search_policy"
+    assert data["clarification"] is None and data["problems"] == []
+
+
+def test_blocked_query_is_invalid(env):
+    data = client.post("/api/ask", json={"query": "帮我代考"}).json()
+    assert data["route"] == "invalid" and data["result_status"] == "refused"
+
+
+def test_request_validation(env):
+    assert client.post("/api/ask", json={"query": ""}).status_code == 422
+    assert client.post("/api/ask", json={"query": "a" * 501}).status_code == 422
+    turns = [{"role": "user", "content": "x"}] * 21
+    assert client.post("/api/ask", json={"query": "q", "history": turns}).status_code == 422
+
+
+def test_sse_order_and_cancel_status(env):
+    with client.stream("POST", "/api/ask", json={"query": "补办校园卡多少钱", "stream": True}) as response:
+        assert response.status_code == 200
+        events = sse_events(response)
+    names = [name for name, _ in events]
+    assert names[0] == "meta" and names[-1] == "final" and names.count("final") == 1
+    assert names.index("progress") < names.index("delta") < names.index("final")
+    meta, final = events[0][1], events[-1][1]
+    assert {"msg_id", "request_id", "cancel_token"} <= set(meta)
+    assert final["msg_id"] == meta["msg_id"] and final["result_status"] == "answered"
+    assert all(d["verified"] for name, d in events if name == "delta")
+
+    done = client.post(f"/api/ask/{meta['request_id']}/cancel", json={"token": meta["cancel_token"]})
+    assert done.status_code == 200 and done.json() == {"status": "finished"}
+    bad = client.post(f"/api/ask/{meta['request_id']}/cancel", json={"token": "x" * 43})
+    assert bad.status_code == 404
+    assert client.post("/api/ask/unknown/cancel", json={"token": "x" * 43}).status_code == 404
+
+
+def test_cancel_active_stream(env):
+    streams = ask._streams(SimpleNamespace(app=client.app))
+    with streams.track() as control:
+        url = f"/api/ask/{control.request_id}/cancel"
+        assert client.post(url, json={"token": control.token}).json() == {"status": "cancelling"}
+        assert control.cancelled.is_set()
+        control.finished = True
+        assert client.post(url, json={"token": control.token}).json() == {"status": "finished"}
+
+
+def test_model_failure_before_first_sentence(env):
+    env["llm"] = FakeLLM([[("raise", RuntimeError("boom"))]])
+    data = client.post("/api/ask", json={"query": "补办校园卡多少钱"})
+    assert data.status_code == 200 and data.json()["result_status"] == "unavailable"
+    env["llm"] = FakeLLM([[("raise", RuntimeError("boom"))]])
+    with client.stream("POST", "/api/ask", json={"query": "补办校园卡多少钱", "stream": True}) as response:
+        assert response.status_code == 200
+        events = sse_events(response)
+    assert events[-1][0] == "final" and events[-1][1]["result_status"] == "unavailable"
+    assert "暂时不可用" in events[-1][1]["answer"]
+
+
+def test_unexpected_exception_ends_with_final(env, monkeypatch):
+    def broken(*args, **kwargs):
+        raise ValueError("意外")
+
+    monkeypatch.setattr(ask, "run_qa", broken)
+    with client.stream("POST", "/api/ask", json={"query": "补办校园卡", "stream": True}) as response:
+        assert response.status_code == 200
+        events = sse_events(response)
+    assert [name for name, _ in events] == ["meta", "final"]
+    assert events[-1][1]["result_status"] == "unavailable"
+    plain = client.post("/api/ask", json={"query": "补办校园卡"})
+    assert plain.status_code == 200 and plain.json()["result_status"] == "unavailable"

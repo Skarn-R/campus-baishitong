@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """评测入口。
 
-同一套题、同一个裁判，跑三组对照与消融实验，指标写入 results 目录。
+同一套题、同一个裁判，对照资料检索（`/api/search`）与智能问答（`/api/ask`），
+指标写入 results 目录。
 
-本脚本只通过 HTTP 调 `/api/ask`，不 import 任何业务模块。
+本脚本只通过 HTTP 访问后端，不 import 任何业务模块。
 """
 from __future__ import annotations
 
@@ -27,24 +28,11 @@ ROOT = Path(__file__).resolve().parents[1]
 REPORT_PATH = ROOT / "eval" / "report.md"
 ANSWER_COVERAGE_THRESHOLD = 0.6
 
-MODE_LABELS: dict[str | None, str] = {
-    None: "完整系统",
-    "no_retrieval": "无检索直答",
-    "no_cite": "无引用要求",
-    "vector_only": "仅向量召回",
-    "bm25_only": "仅BM25召回",
-    "no_rrf": "关闭RRF",
-    "no_rerank": "关闭重排",
-}
-COMPARE_RAG: list[str | None] = [None, "no_retrieval", "no_cite"]
-COMPARE_RECALL: list[str | None] = [None, "bm25_only", "vector_only"]
-ABLATION: list[str | None] = [None, "no_rrf", "no_rerank", "no_cite"]
+MODES = ("search", "qa")
+MODE_LABELS: dict[str, str] = {"search": "资料检索", "qa": "智能问答"}
+SEARCH_TOP_K = 5
 
 _CN_PUNCT = re.compile(r"[\s，。、；：！？“”‘’（）《》,.;:!?()\[\]【】\-—·…]")
-
-
-def _slug(mode: str | None) -> str:
-    return mode or "full"
 
 
 def _load_questions(path: Path) -> list[dict[str, str]]:
@@ -78,7 +66,7 @@ def _tokens(text: str) -> set[str]:
 
 
 def answer_coverage(standard: str, answer: str) -> float:
-    """旧版词项覆盖率，仅供兼容性对照。"""
+    """词项覆盖率：标准文本的词项在回答中出现的比例。"""
     standard_tokens = _tokens(standard)
     if not standard_tokens:
         return 0.0
@@ -95,39 +83,48 @@ def answer_point_coverage(points: str, answer: str) -> tuple[int, int, float]:
     return covered, len(required), covered / len(required)
 
 
-REFUSE_MARKER = "没查到相关规定"
-EXTRACTIVE_MARKERS = ("我查到这些内容", "我查到这条")
+REFUSE_MARKER = "没查到"
 
 
 def _is_refused(body: dict[str, Any]) -> bool:
-    """按回答文本判断是否拒答。
-
-    只看 `confidence=low` 且无引用会把“无检索直答”误判成拒答，
-    因此以提示词约定的拒答话术为准。
-    """
-    return REFUSE_MARKER in (body.get("answer") or "")
+    """拒答判定：接口状态为 refused，或回答含“没查到”。"""
+    return body.get("result_status") == "refused" or REFUSE_MARKER in (body.get("answer") or "")
 
 
-def _looks_degraded(body: dict[str, Any], mode: str | None) -> bool:
-    """优先使用接口标记的生成来源；旧版接口才按回答模板识别。"""
-    source = body.get("generation_source")
-    if source:
-        return source == "extractive"
-    answer = body.get("answer") or ""
-    return any(answer.startswith(marker) for marker in EXTRACTIVE_MARKERS)
+def _is_unavailable(body: dict[str, Any]) -> bool:
+    """模型不可用（首句前失败或超时）的响应值得重试，并单列为降级。"""
+    return body.get("result_status") == "unavailable"
+
+
+def _search_view(body: dict[str, Any]) -> dict[str, Any]:
+    """把检索响应转成与问答响应相同的字段：命中块视为引用，正文拼接供要点匹配。"""
+    chunks = [chunk for chunk in body.get("chunks") or [] if (chunk.get("score") or 0) > 0]
+    return {
+        "answer": "\n".join(chunk.get("text", "") for chunk in chunks),
+        "citations": chunks,
+        "problems": [],
+        "result_status": "answered" if chunks else "refused",
+        "model_calls": 0,
+        "tool_trace": [],
+    }
 
 
 def _ask(
     client: httpx.Client,
     api_base: str,
     question: str,
-    mode: str | None,
+    mode: str | None = "qa",
     retries: int = 2,
     retry_wait: float = 2.0,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {"query": question, "stream": False}
-    if mode:
-        payload["ablation"] = mode
+    """按模式请求后端。`qa`（默认）走 `/api/ask`，`search` 走 `/api/search`。"""
+    is_search = mode == "search"
+    path = "/api/search" if is_search else "/api/ask"
+    payload: dict[str, Any] = {"query": question}
+    if is_search:
+        payload["top_k"] = SEARCH_TOP_K
+    else:
+        payload["stream"] = False
     last: dict[str, Any] = {}
     overall_started = time.perf_counter()
     for attempt in range(retries + 1):
@@ -135,7 +132,7 @@ def _ask(
         retryable = False
         wait = retry_wait * (2 ** attempt)
         try:
-            response = client.post(f"{api_base}/api/ask", json=payload)
+            response = client.post(f"{api_base}{path}", json=payload)
             latency = int((time.perf_counter() - started) * 1000)
             if response.status_code != 200:
                 last = {
@@ -152,9 +149,11 @@ def _ask(
                         pass
             else:
                 body = response.json()
+                if is_search:
+                    body = _search_view(body)
                 body["server_latency_ms"] = body.get("latency_ms") or latency
                 body["latency_ms"] = int((time.perf_counter() - overall_started) * 1000)
-                if not _looks_degraded(body, mode):
+                if not _is_unavailable(body):
                     body["retries_attempted"] = attempt
                     return body
                 last = body
@@ -175,17 +174,34 @@ def _ask(
     return last
 
 
+def _p95(values: list[int]) -> int:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(0.95 * len(ordered)))] if ordered else 0
+
+
+def _avg(values: list[int | float], digits: int = 0) -> float | int:
+    if not values:
+        return 0
+    value = statistics.mean(values)
+    return round(value, digits) if digits else int(value)
+
+
 def _mode_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """汇总一个模式的指标。错误响应不计入质量率与延迟；检索模式不计拒答和引用校验。"""
+    empty = {
+        "questions": 0, "answered": 0,
+        "answer_questions": 0, "refuse_questions": 0,
+        "cite_hit_rate": 0.0, "answer_correct_rate": 0.0,
+        "refuse_correct_rate": 0.0, "citation_pass_rate": None,
+        "avg_latency_ms": 0, "p50_latency_ms": 0, "p95_latency_ms": 0,
+        "request_errors": 0, "degraded_answers": 0,
+        "avg_model_calls": 0.0, "avg_tool_calls": 0.0,
+        "avg_first_delta_ms": 0, "p95_first_delta_ms": 0,
+    }
     total = len(rows)
     if not total:
-        return {
-            "questions": 0, "answered": 0,
-            "answer_questions": 0, "refuse_questions": 0,
-            "cite_hit_rate": 0.0, "answer_correct_rate": 0.0,
-            "refuse_correct_rate": 0.0, "citation_pass_rate": 0.0,
-            "avg_latency_ms": 0, "p50_latency_ms": 0, "p95_latency_ms": 0,
-            "request_errors": 0, "degraded_answers": 0,
-        }
+        return empty
+    is_search = rows[0]["mode"] == "search"
     valid_rows = [row for row in rows if not row.get("error")]
     cite_rows = [row for row in valid_rows if row["source_doc_id"]]
     cite_hits = [
@@ -197,14 +213,16 @@ def _mode_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         row for row in answer_rows
         if row["points_required"] > 0 and row["points_covered"] == row["points_required"]
     ]
-    refuse_rows = [row for row in valid_rows if row["is_refuse"]]
+    refuse_rows = [] if is_search else [row for row in valid_rows if row["is_refuse"]]
     refuse_correct = [row for row in refuse_rows if row["refused"]]
     no_problems = [row for row in valid_rows if not row.get("problems")]
     latencies = [row["latency_ms"] for row in valid_rows if row.get("latency_ms")]
-    citation_pass_rate = None if rows[0]["mode"] == "no_cite" else (
+    first_deltas = [row["first_delta_ms"] for row in valid_rows if row.get("first_delta_ms")]
+    citation_pass_rate = None if is_search else (
         round(len(no_problems) / len(valid_rows), 4) if valid_rows else 0.0
     )
     return {
+        **empty,
         "questions": total,
         "answered": sum(1 for row in valid_rows if not row["refused"]),
         "answer_questions": len(answer_rows),
@@ -213,11 +231,15 @@ def _mode_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "answer_correct_rate": round(len(answer_correct) / len(answer_rows), 4) if answer_rows else 0.0,
         "refuse_correct_rate": round(len(refuse_correct) / len(refuse_rows), 4) if refuse_rows else 0.0,
         "citation_pass_rate": citation_pass_rate,
-        "avg_latency_ms": int(statistics.mean(latencies)) if latencies else 0,
+        "avg_latency_ms": _avg(latencies),
         "p50_latency_ms": int(statistics.median(latencies)) if latencies else 0,
-        "p95_latency_ms": sorted(latencies)[min(len(latencies) - 1, int(0.95 * len(latencies)))] if latencies else 0,
+        "p95_latency_ms": _p95(latencies),
         "request_errors": sum(1 for row in rows if row.get("error")),
         "degraded_answers": sum(1 for row in rows if row.get("degraded") and not row.get("error")),
+        "avg_model_calls": _avg([row.get("model_calls", 0) for row in valid_rows], 2),
+        "avg_tool_calls": _avg([row.get("tool_calls", 0) for row in valid_rows], 2),
+        "avg_first_delta_ms": _avg(first_deltas),
+        "p95_first_delta_ms": _p95(first_deltas),
     }
 
 
@@ -226,7 +248,8 @@ def _write_per_question(path: Path, rows: list[dict[str, Any]]) -> None:
         "mode", "question_id", "question_type", "difficulty", "question",
         "answer", "standard_answer", "points_covered", "points_required", "point_coverage",
         "cite_hit", "refused", "confidence", "citation_count", "problem_count",
-        "latency_ms", "retries_attempted", "generation_source", "degraded", "error",
+        "result_status", "model_calls", "tool_calls", "first_delta_ms",
+        "latency_ms", "retries_attempted", "degraded", "error",
     ]
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
@@ -248,9 +271,12 @@ def _write_per_question(path: Path, rows: list[dict[str, Any]]) -> None:
                 "confidence": row.get("confidence", ""),
                 "citation_count": len(row.get("citations", [])),
                 "problem_count": len(row.get("problems", [])),
+                "result_status": row.get("result_status", ""),
+                "model_calls": row.get("model_calls", 0),
+                "tool_calls": row.get("tool_calls", 0),
+                "first_delta_ms": row.get("first_delta_ms", 0),
                 "latency_ms": row.get("latency_ms", 0),
                 "retries_attempted": row.get("retries_attempted", 0),
-                "generation_source": row.get("generation_source", ""),
                 "degraded": "1" if row.get("degraded") else "0",
                 "error": row.get("error", ""),
             })
@@ -259,8 +285,9 @@ def _write_per_question(path: Path, rows: list[dict[str, Any]]) -> None:
 def _table(metrics: list[dict[str, Any]]) -> str:
     """生成统一格式的指标表；列顺序与 `eval/report.md` 保持一致。"""
     lines = [
-        "| 组别 | 题数 | 出处命中率 | 要点达标率 | 拒答正确率 | 引用校验通过率 | 平均延迟 | p95延迟 | 请求错误 | 降级回答 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| 模式 | 题数 | 出处命中率 | 要点达标率 | 拒答正确率 | 引用校验通过率 | 平均延迟 | p95延迟 "
+        "| 平均模型调用 | 平均工具调用 | 平均首句耗时 | 请求错误 | 模型不可用 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for item in metrics:
         answer_rate = f"{item['answer_correct_rate']:.2%}" if item.get("answer_questions") else "—"
@@ -268,10 +295,16 @@ def _table(metrics: list[dict[str, Any]]) -> str:
         citation_rate = f"{item['citation_pass_rate']:.2%}" if item.get("citation_pass_rate") is not None else "—"
         p95 = item.get("p95_latency_ms")
         p95_text = f"{p95} ms" if p95 else "—"
+        first = item.get("avg_first_delta_ms")
+        first_text = f"{first} ms" if first else "—"
+        is_qa = item["mode"] == "qa"
+        calls = f"{item.get('avg_model_calls', 0):.2f}" if is_qa else "—"
+        tools = f"{item.get('avg_tool_calls', 0):.2f}" if is_qa else "—"
         lines.append(
             f"| {item['label']} | {item['questions']} | {item['cite_hit_rate']:.2%} | "
             f"{answer_rate} | {refuse_rate} | "
             f"{citation_rate} | {item['avg_latency_ms']} ms | {p95_text} | "
+            f"{calls} | {tools} | {first_text} | "
             f"{item['request_errors']} | {item['degraded_answers']} |"
         )
     return "\n".join(lines)
@@ -280,7 +313,7 @@ def _table(metrics: list[dict[str, Any]]) -> str:
 def _failure_lines(rows: list[dict[str, Any]], limit: int = 10) -> str:
     failures = [
         row for row in rows
-        if row["mode"] is None and (
+        if row["mode"] == "qa" and (
             row.get("error")
             or (row["is_refuse"] and not row["refused"])
             or (not row["is_refuse"] and row["refused"])
@@ -288,7 +321,7 @@ def _failure_lines(rows: list[dict[str, Any]], limit: int = 10) -> str:
         )
     ]
     if not failures:
-        return "完整系统组没有失败案例。"
+        return "智能问答组没有失败案例。"
     lines = ["| 题目 | 类型 | 要点覆盖 | 失败原因 |", "|---|---|---:|---|"]
     for row in failures[:limit]:
         if row.get("error"):
@@ -322,13 +355,13 @@ def _display_path(path_value: str) -> str:
 def _notes_section() -> str:
     """报告末尾的口径说明与限制，随脚本一起生成，避免手工追加。"""
     return "\n".join([
-        "## 六、口径与限制",
+        "## 五、口径与限制",
         "",
         "- 本报告全部内容由脚本生成；如需补充人工分析，请另建文件，不要直接改写本报告。",
         "- 指标为规则判定：答案要点按题库人工标注的原子要点逐项计算，词项覆盖率 ≥ 0.6 记为命中；"
-        "引用校验通过率在无引用要求组（no_cite）不计算。",
-        "- 降级判定基于回答文本特征，不等同于确认模型服务故障；排查时应结合 `logs/app-*.log` 中的"
-        "`llm_failed_fallback` 与 `ask_phase_timing` 事件。",
+        "资料检索组以命中块正文代替回答，不计算拒答正确率、引用校验通过率及模型指标。",
+        "- 模型不可用以 `result_status=unavailable` 判定，已按重试次数重试；排查时应结合 `logs/app-*.log`。",
+        "- 工具调用数取 `tool_trace` 长度，首句耗时取 `timings_ms.first_delta_ms`（非流式请求可能缺失，此时不计入均值）。",
         "- 限定题量、连接失败或大规模降级时，本报告只能作为诊断材料，不能当作正式性能基线。",
         "",
     ])
@@ -340,25 +373,24 @@ def _write_report(
     rows: list[dict[str, Any]],
     meta: dict[str, Any],
 ) -> None:
-    full = next((item for item in metrics["compare_rag"] if item["mode"] == ""), None)
-    no_retrieval = next((item for item in metrics["compare_rag"] if item["mode"] == "no_retrieval"), None)
-    no_cite = next((item for item in metrics["compare_rag"] if item["mode"] == "no_cite"), None)
+    items = metrics["compare_rag"]
+    search = next((item for item in items if item["mode"] == "search"), None)
+    qa = next((item for item in items if item["mode"] == "qa"), None)
     conclusion: list[str] = []
-    if full and no_retrieval:
-        diff = (full["answer_correct_rate"] - no_retrieval["answer_correct_rate"]) * 100
+    if search and qa:
+        diff = (qa["answer_correct_rate"] - search["answer_correct_rate"]) * 100
         conclusion.append(
-            f"完整系统答案要点达标率为 {_pct(full['answer_correct_rate'])}%，"
-            f"无检索直答为 {_pct(no_retrieval['answer_correct_rate'])}%，"
+            f"智能问答答案要点达标率为 {_pct(qa['answer_correct_rate'])}%，"
+            f"资料检索命中块为 {_pct(search['answer_correct_rate'])}%，"
             f"{'高出' if diff >= 0 else '低了'} {abs(diff):.1f} 个百分点。"
         )
         conclusion.append(
-            f"完整系统出处命中率为 {_pct(full['cite_hit_rate'])}%，"
-            f"无检索直答为 {_pct(no_retrieval['cite_hit_rate'])}%。"
+            f"出处命中率：智能问答 {_pct(qa['cite_hit_rate'])}%，资料检索 {_pct(search['cite_hit_rate'])}%。"
         )
-    if full and no_cite:
+    if qa:
         conclusion.append(
-            f"无引用要求组答案要点达标率为 {_pct(no_cite['answer_correct_rate'])}%；"
-            "该组不计算引用校验通过率。"
+            f"智能问答平均模型调用 {qa['avg_model_calls']:.2f} 次、工具调用 {qa['avg_tool_calls']:.2f} 次，"
+            f"平均延迟 {qa['avg_latency_ms']} ms。"
         )
     conclusion.append(
         f"本批评测共 {meta['question_count']} 题，"
@@ -380,31 +412,22 @@ def _write_report(
             f"procedure {meta['type_counts'].get('procedure', 0)}、"
             f"refuse {meta['type_counts'].get('refuse', 0)}）。",
             f"- 后端：`{meta['api_base']}`，知识库 {meta.get('docs', '—')} 篇 / {meta.get('chunks', '—')} 块。",
-            "- 判定方式：按题库中人工标注的原子答案要点逐点计算，单点词项覆盖率 ≥ 0.6 视为命中；所有要点命中才计为答案达标。拒答按 `allow_refuse` 判定。引用校验通过率是回答无引用问题的题目占比；无引用要求组不计算该指标。",
-            f"- 请求失败 {meta['failed_requests']} 次；成功响应中抽取式降级 {meta['degraded_answers']} 次。错误响应不计入质量率与延迟。",
+            "- 对照组：资料检索（`POST /api/search`，取正分命中块）与智能问答（`POST /api/ask`）。",
+            "- 判定方式：按题库中人工标注的原子答案要点逐点计算，单点词项覆盖率 ≥ 0.6 视为命中；所有要点命中才计为答案达标。"
+            "拒答按 `result_status=refused` 或回答含“没查到”判定，并对照 `allow_refuse`。"
+            "引用校验通过率是回答无未核验句（problems 为空）的题目占比。",
+            f"- 请求失败 {meta['failed_requests']} 次；成功响应中模型不可用 {meta['degraded_answers']} 次。错误响应不计入质量率与延迟。",
             "- 重复运行可能因大模型采样产生小幅波动。",
-            (f"- 本次有 {meta['degraded_answers']} 个成功响应使用抽取式兜底。" if meta.get("degraded_answers") else
-             "- 本次成功响应均未触发抽取式兜底。"),
             "",
-            "## 二、三组对照",
+            "## 二、指标对照",
             "",
-            "### 2.1 有检索 / 无检索 / 无引用要求",
+            _table(items),
             "",
-            _table(metrics["compare_rag"]),
-            "",
-            "### 2.2 混合召回 / 仅BM25 / 仅向量",
-            "",
-            _table(metrics["compare_recall"]),
-            "",
-            "## 三、消融实验",
-            "",
-            _table(metrics["ablation"]),
-            "",
-            "## 四、失败案例",
+            "## 三、失败案例",
             "",
             _failure_lines(rows),
             "",
-            "## 五、结论",
+            "## 四、结论",
             "",
             "\n".join(f"- {line}" for line in conclusion),
             "",
@@ -418,9 +441,8 @@ def run_eval(
     api_base: str,
     questions_path: Path,
     out_dir: Path | None = None,
-    mode: str = "compare",
+    mode: str = "all",
     limit: int | None = None,
-    only_mode: str | None = None,
     timeout: float = 120.0,
     retries: int = 2,
     sleep_between: float = 0.3,
@@ -431,45 +453,30 @@ def run_eval(
         api_base: 后端基地址。
         questions_path: 评测集 CSV 路径。
         out_dir: 结果输出目录；省略时按本次开始时间生成 `eval/results/YYYYMMDD_HHMMSS/`。
-        mode: all（全部组）、compare（两组对照）或 ablation（消融）。
+        mode: all（检索与问答）、search（仅资料检索）或 qa（仅智能问答）。
         limit: 只跑前 N 题，用于冒烟。
-        only_mode: 只跑指定模式，取值 full 或 ABLATION 名称。
         timeout: 单次请求超时秒数。
-        retries: 检测到抽取式降级时的重试次数。
+        retries: 模型不可用或限流时的重试次数。
         sleep_between: 两次请求之间的间隔秒数，降低模型服务限流概率。
 
     Returns:
         写出的汇总字典。
     """
-    if only_mode and only_mode != "full" and only_mode not in MODE_LABELS:
-        raise ValueError(f"未知的 --only-mode：{only_mode}")
+    if mode != "all" and mode not in MODES:
+        raise ValueError(f"未知的评测模式：{mode}")
     questions = _load_questions(questions_path)
     if limit:
         questions = questions[:limit]
-
-    if only_mode and only_mode != "full":
-        modes: list[str | None] = [only_mode]
-    elif only_mode == "full":
-        modes = [None]
-    elif mode == "ablation":
-        modes = ABLATION
-    elif mode == "all":
-        modes = COMPARE_RAG + COMPARE_RECALL + ABLATION
-    else:
-        modes = COMPARE_RAG + COMPARE_RECALL
-    unique_modes: list[str | None] = []
-    for item in modes:
-        if item not in unique_modes:
-            unique_modes.append(item)
+    modes = list(MODES) if mode == "all" else [mode]
 
     started_at = datetime.now()
     if out_dir is None:
         out_dir = ROOT / "eval" / "results" / started_at.strftime("%Y%m%d_%H%M%S")
     rows: list[dict[str, Any]] = []
     with httpx.Client(timeout=timeout) as client:
-        for ablation in unique_modes:
+        for current in modes:
             for question in questions:
-                body = _ask(client, api_base, question["question"], ablation, retries=retries, retry_wait=2.0)
+                body = _ask(client, api_base, question["question"], current, retries=retries, retry_wait=2.0)
                 if sleep_between:
                     time.sleep(sleep_between)
                 answer = body.get("answer") or ""
@@ -479,7 +486,7 @@ def run_eval(
                 )
                 citations = body.get("citations") or []
                 rows.append({
-                    "mode": ablation,
+                    "mode": current,
                     "question_id": question["question_id"],
                     "question_type": question["question_type"],
                     "difficulty": question.get("difficulty", ""),
@@ -497,28 +504,29 @@ def run_eval(
                     "confidence": (body.get("confidence") or {}).get("level", ""),
                     "citations": citations,
                     "problems": body.get("problems") or [],
+                    "result_status": body.get("result_status", ""),
+                    "model_calls": body.get("model_calls", 0),
+                    "tool_calls": len(body.get("tool_trace") or []),
+                    "first_delta_ms": (body.get("timings_ms") or {}).get("first_delta_ms", 0),
                     "latency_ms": body.get("latency_ms", 0),
                     "retries_attempted": body.get("retries_attempted", 0),
-                    "generation_source": body.get("generation_source", ""),
                     "error": body.get("error", ""),
                     "degraded": bool(body.get("degraded")) and not bool(body.get("error")),
                 })
 
-    metrics: dict[str, list[dict[str, Any]]] = {}
-    for group, group_modes in (
-        ("compare_rag", COMPARE_RAG),
-        ("compare_recall", COMPARE_RECALL),
-        ("ablation", ABLATION),
-    ):
-        metrics[group] = [
+    # 汇总键沿用 `/api/eval/summary` 的 compare_rag 分组：两种模式依次放入其中。
+    metrics: dict[str, list[dict[str, Any]]] = {
+        "compare_rag": [
             {
-                "mode": item or "",
+                "mode": item,
                 "label": MODE_LABELS[item],
                 **_mode_metrics([row for row in rows if row["mode"] == item]),
             }
-            for item in group_modes
-            if item in unique_modes
-        ]
+            for item in modes
+        ],
+        "compare_recall": [],
+        "ablation": [],
+    }
 
     finished_at = datetime.now()
     question_count = len(questions)
@@ -543,7 +551,7 @@ def run_eval(
         "questions_path": str(questions_path),
         "questions_sha256": hashlib.sha256(questions_path.read_bytes()).hexdigest()[:16],
         "limit": limit,
-        "modes": unique_modes,
+        "modes": modes,
         "question_count": question_count,
         "type_counts": type_counts,
         "docs": stats.get("docs"),
@@ -557,7 +565,6 @@ def run_eval(
     }
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "per_question.csv").parent.mkdir(parents=True, exist_ok=True)
     _write_per_question(out_dir / "per_question.csv", rows)
     (out_dir / "run_meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -568,16 +575,6 @@ def run_eval(
         "run_meta": meta,
         **metrics,
     }
-    # 只跑了部分组时，保留上一次完整汇总中未覆盖的组，便于看板一次展示全部结果
-    previous_path = out_dir / "summary.json"
-    if limit is None and only_mode is None and mode != "all" and previous_path.exists():
-        try:
-            previous = json.loads(previous_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            previous = {}
-        for group in ("compare_rag", "compare_recall", "ablation"):
-            if not summary.get(group) and previous.get(group):
-                summary[group] = previous[group]
     (out_dir / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -600,15 +597,11 @@ def main(argv: list[str] | None = None) -> int:
         "--out", type=Path, default=None,
         help="结果目录；省略时写入 eval/results/<本次开始时间>/",
     )
-    parser.add_argument("--mode", choices=("all", "compare", "ablation"), default="all")
+    parser.add_argument("--mode", choices=("all", *MODES), default="all",
+                        help="all 同时跑资料检索与智能问答；search 或 qa 只跑一种")
     parser.add_argument("--limit", type=int, default=None, help="只跑前 N 题")
-    parser.add_argument(
-        "--only-mode",
-        default=None,
-        help="只跑一个模式：full / no_retrieval / no_cite / vector_only / bm25_only / no_rrf / no_rerank",
-    )
     parser.add_argument("--timeout", type=float, default=120.0)
-    parser.add_argument("--retries", type=int, default=2, help="检测到降级回答时的重试次数")
+    parser.add_argument("--retries", type=int, default=2, help="模型不可用或限流时的重试次数")
     parser.add_argument("--sleep", type=float, default=0.3, help="请求间隔秒数")
     args = parser.parse_args(argv)
 
@@ -619,7 +612,6 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=args.out,
             mode=args.mode,
             limit=args.limit,
-            only_mode=args.only_mode,
             timeout=args.timeout,
             retries=args.retries,
             sleep_between=args.sleep,
@@ -628,26 +620,23 @@ def main(argv: list[str] | None = None) -> int:
         print(exc)
         return 2
 
-    printed: set[str] = set()
-    for group in ("compare_rag", "compare_recall", "ablation"):
-        for item in summary.get(group, []):
-            if item["mode"] in printed:
-                continue
-            printed.add(item["mode"])
-            print(
-                f"{item['label']:<12} 题数 {item['questions']:>3} "
-                f"出处命中 {item['cite_hit_rate']:.2%} "
-                f"答案正确 {item['answer_correct_rate']:.2%} "
-                f"拒答正确 {item['refuse_correct_rate']:.2%} "
-                f"平均延迟 {item['avg_latency_ms']} ms"
-            )
+    for item in summary.get("compare_rag", []):
+        print(
+            f"{item['label']:<8} 题数 {item['questions']:>3} "
+            f"出处命中 {item['cite_hit_rate']:.2%} "
+            f"答案正确 {item['answer_correct_rate']:.2%} "
+            f"拒答正确 {item['refuse_correct_rate']:.2%} "
+            f"平均延迟 {item['avg_latency_ms']} ms "
+            f"模型调用 {item['avg_model_calls']:.2f} 工具调用 {item['avg_tool_calls']:.2f} "
+            f"首句 {item['avg_first_delta_ms']} ms"
+        )
     degraded = summary.get("run_meta", {}).get("degraded_answers", 0)
     errors = summary.get("run_meta", {}).get("failed_requests", 0)
     if degraded:
-        print(f"[WARNING] {degraded} successful responses used extractive fallback.")
+        print(f"[WARNING] {degraded} successful responses reported the model as unavailable.")
     if errors:
         print(f"[WARNING] {errors} requests failed after retries.")
-    print(f"Results written to {args.out}, report at {REPORT_PATH}")
+    print(f"Results written to {args.out or 'eval/results/<timestamp>'}, report at {REPORT_PATH}")
     return 0
 
 

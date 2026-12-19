@@ -112,33 +112,19 @@ def _events(response) -> list[tuple[str, dict]]:
     return events
 
 
-def test_ask_stream_events_for_refusal(live_client: TestClient) -> None:
-    """知识库没有依据的问题：meta → delta → final，且 citations 为空。"""
+def test_ask_stream_events_without_model(live_client: TestClient) -> None:
+    """无模型密钥：meta → ... → final(unavailable)，不返回 500，引用为空。"""
     with live_client.stream("POST", "/api/ask", json={"query": "学校游泳馆几点开门", "stream": True}) as response:
         assert response.headers["content-type"].startswith("text/event-stream")
         events = _events(response)
     names = [name for name, _ in events]
-    assert names[0] == "meta" and names[-1] == "final"
+    assert names[0] == "meta" and names[-1] == "final" and names.count("final") == 1
     final = dict(events)["final"]
     assert final["citations"] == [] and final["confidence"]["level"] == "low"
-    streamed = "".join(data["text"] for name, data in events if name == "delta")
-    assert streamed == final["answer"]
+    assert final["result_status"] == "unavailable"
 
 
-def test_ask_stream_matches_final_answer(live_client: TestClient) -> None:
-    """有依据的问题：只在全部 delta 后发送已验证的引用。"""
-    with live_client.stream("POST", "/api/ask", json={"query": "缓考怎么申请", "stream": True}) as response:
-        events = _events(response)
-    names = [name for name, _ in events]
-    final = dict(events)["final"]
-    assert names.count("citations") == int(bool(final["citations"]))
-    if "citations" in names:
-        assert names[-2:] == ["citations", "final"]
-        assert dict(events)["citations"] == final["citations"]
-    import re
-
-    draft = "".join(data["text"] for name, data in events if name == "delta")
-    allowed = {c["idx"] for c in final["citations"]}
-    assert set(map(int, re.findall(r"\[(\d+)\]", final["answer"]))) == allowed
-    assert re.sub(r"\[\d+\]", "", draft).strip() == re.sub(r"\[\d+\]", "", final["answer"]).strip()
+def test_ask_json_without_model(live_client: TestClient) -> None:
+    final = live_client.post("/api/ask", json={"query": "缓考怎么申请"}).json()
+    assert final["result_status"] == "unavailable" and final["route"] == "qa"
     assert final["confidence"]["level"] in ("high", "medium", "low")

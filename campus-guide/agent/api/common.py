@@ -14,11 +14,9 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from agent.generate import AnswerGenerator
 from agent.knowledge.service import KnowledgeService
 from agent.llm import load_llm_from_env
 from agent.logging_setup import setup_logging
-from agent.router import IntentRouter
 from agent.sop.engine import SOPEngine
 from agent.sop.repository import MatterRepository
 
@@ -77,13 +75,11 @@ def doc_title_of(doc_id: str | None) -> str | None:
 
 
 def build_state() -> dict[str, Any]:
-    """构建检索、路由与生成所需的运行时状态。"""
+    """构建检索与模型客户端所需的运行时状态。"""
     service = knowledge_service()
     llm = load_llm_from_env()
     return {
         "service": service,
-        "router": IntentRouter(llm, find_matter),
-        "generator": AnswerGenerator(llm, ROOT / "prompts" / "system.txt"),
         "llm": llm,
     }
 
@@ -96,6 +92,22 @@ def get_state() -> dict[str, Any]:
         state = _STATE.copy()
     state["chunks"] = state["service"].retrieval().retriever.chunks
     return state
+
+
+def _state() -> dict[str, Any]:
+    """在调用时解析运行时状态。
+
+    经过 `agent.api` 包属性查找，使测试可以 monkeypatch `agent.api.get_state`
+    替换整条依赖链（检索服务、模型客户端），无需改动内部实现。
+    """
+    from agent.api import get_state as _package_get_state
+
+    return _package_get_state()
+
+
+def sse(event: str, data: Any) -> str:
+    """构造一条 SSE 事件。"""
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 def close_llm_clients() -> None:

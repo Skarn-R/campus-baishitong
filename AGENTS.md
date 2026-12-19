@@ -44,8 +44,8 @@ copy .env.example .env
 
 ```text
 campus-guide/
-├── agent/                 意图路由、模型生成、会话、工具和 API
-│   ├── api/               FastAPI 应用、模型、状态、安全、问答流程与路由
+├── agent/                 问答 Agent（qa/）、会话、向导、工具和 API
+│   ├── api/               FastAPI 应用、模型、状态、安全与路由
 │   │   └── routers/       按业务域拆分的接口模块
 │   ├── sop/               动态事项目录、配置校验、存储和检索任务
 │   └── tools/             天气、校历、电话、空教室工具适配器
@@ -77,7 +77,7 @@ web/ ──HTTP──▶ agent/api/ ──▶ agent/ 编排与业务流程
 - `agent/api/__init__.py` 创建 FastAPI 应用、装配路由、中间件和启动预热。
 - `agent/api/models.py` 是 API 请求和响应模型的集中定义处。
 - `agent/api/routers/` 按运维、问答、检索、向导、工具、知识库、通知、校园内容、认证、日志和评测拆分路由。
-- `agent/api/ask_flow.py` 编排路由、检索、生成后的证据校验和置信度。
+- `agent/qa/` 是问答引擎，见下文“核心执行链路”。
 - `agent/api/common.py` 管理运行时状态及知识库服务绑定。
 - `agent/api/security.py` 管理口令校验、token 签发与接口保护。
 - `retrieval/service.py` 是检索服务门面；`retrieval/store.py` 集中管理 Chroma 客户端。
@@ -87,11 +87,11 @@ web/ ──HTTP──▶ agent/api/ ──▶ agent/ 编排与业务流程
 
 ### 问答
 
-`web/app.py` 与 `web/chat.py` 在提交时固定模式，按历史消息自身的模式回放。资料检索仅调用 `POST /api/search`，独立于问答上下文。智能问答显式请求 `POST /api/ask` 的 `profile=smart`。省略该字段默认走 `legacy`，兼容原有抽取式兜底与消融评测。
+`web/app.py` 与 `web/chat.py` 在提交时固定模式，按历史消息自身的模式回放。资料检索仅调用 `POST /api/search`，独立于问答历史。智能问答请求 `POST /api/ask`，请求为 `{query, history, stream}`，历史由前端携带（4 轮、3000 字），后端无状态。
 
-智能问答由 `agent/api/smart.py` 编排。普通咨询先由 `agent/query_planner.py` 规划，`agent/reasoning/` 最多补查两轮并预留一次生成。全轮最多四次逻辑调用、90 秒。结构清楚的清单可直接引用原文。维护时同步检查 `tests/test_reading.py`、`tests/test_relations.py` 和 [问答维护说明](campus-guide/docs/reasoning.md)。每项仅使用 `agent/evidence.py` 分配的资料。模型故障需由用户手动切换检索。历史问题只用于理解需求，制度事实每轮重新检索。向导由 `agent/sop/engine.py` 匹配 SQLite 中的已发布事项。入口只传事项 ID，`agent/session.py` 保存独立会话。向导复用逐句核验流，不调用规划模型。详见 `campus-guide/docs/guide.md`。
+问答由 `agent/qa/` 实现为工具调用式检索 Agent：`guard.py` 拦截隐私与违规输入，`engine.py` 组装消息并循环调用模型，模型通过 `search_policy`、`read_document`、`ask_user` 自主检索、阅读或澄清。每轮最多 4 次模型调用、60 秒，剩余 20 秒时强制作答。`evidence.py` 对本轮工具结果统一编号，历史不作证据；`stream.py` 逐句切分，`retrieval/cite.py` 轻量核验引用编号与数字，未通过的句子保留并标注“请核对原文”，不删句。结果状态为 `answered`、`partial`、`clarify`、`refused`、`unavailable`、`interrupted`。模型故障需由用户手动切换检索，不做抽取式兜底。向导由 `agent/sop/engine.py` 匹配 SQLite 中的已发布事项，入口只传事项 ID，`agent/session.py` 保存独立会话，`agent/sop/generation.py` 产出 `GuideSpec` 并复用问答引擎。详见 [问答维护说明](campus-guide/docs/qa.md) 与 `campus-guide/docs/guide.md`。
 
-维护智能问答时运行 `tests/test_chat_modes.py`、`tests/test_ask_stream_http.py`、`tests/test_chat_ui.py` 及完整测试。双模式对照入口为 `python -m eval.run_comparison`，结果独立写入 `eval/results/comparison/`。真实评测会调用配置的模型服务。
+维护问答时运行 `tests/test_qa_units.py`、`tests/test_qa_engine.py`、`tests/test_ask_stream_http.py`、`tests/test_chat_ui.py` 及完整测试。检索与问答对照入口为 `python -m eval.run_comparison`（`search` 与 `qa` 两种模式），结果独立写入 `eval/results/comparison/`。真实评测会调用配置的模型服务。
 
 ### 知识入库
 
@@ -106,7 +106,7 @@ web/ ──HTTP──▶ agent/api/ ──▶ agent/ 编排与业务流程
 - Web/API：FastAPI、Uvicorn、Pydantic、python-multipart、httpx、python-dotenv。
 - 知识与检索：Chroma、rank-bm25、jieba、PyMuPDF、python-docx。
 - 前端与测试：Streamlit、pytest。
-- 模型使用 DeepSeek 兼容聊天接口。缺少密钥时智能问答提示切换，旧版问答使用本地抽取。
+- 模型使用 DeepSeek 兼容聊天接口。缺少密钥时问答返回 `unavailable` 并提示切换资料检索。
 - 默认嵌入：512 维字符 bigram 哈希；默认重排：词面 token 覆盖与短语匹配。二者均不是语义模型。
 - 可选嵌入：`EMBEDDING_PROVIDER=bge` 使用本地 Sentence Transformers 模型。模型切换后必须全量重建向量索引，避免查询向量与已有索引维度或语义空间不匹配。
 - Chroma 通过嵌入式持久化客户端运行，无需单独服务。
@@ -118,8 +118,8 @@ web/ ──HTTP──▶ agent/api/ ──▶ agent/ 编排与业务流程
 - 知识库管理统一使用 `/api/admin/kb`。当前接口契约见 `campus-guide/docs/api.md`。修改请求/响应字段时同步更新模型、接口文档和对应测试。
 - 新增或移除路由时同步更新路由注册测试和接口文档。
 - `agent/api/__init__.py` 保留拆分前的部分顶层名称供旧测试或脚本兼容。重构接口层时先检查这些导出和调用者。
-- 新版页面使用 `profile=smart` 和 `stream_mode=sentence`。每个 `delta` 携带已核验句子及出处。收到 `final` 时以最终响应为准，取消或断开时保留已收到的核验内容。
-- `agent/api/smart_runtime.py` 持有异步 HTTP 池和受控检索线程池，模型请求与兼容流程共用并发额度。`agent/api/ask_sessions.py` 在单进程跟踪流式取消。`web/chat_stream.py` 管理后台网络任务，界面状态由 Streamlit 脚本线程更新。
+- 流式问答每个 `delta` 携带已核验句子及出处。收到 `final` 时以最终响应为准，取消或断开时保留已收到的核验内容。
+- `agent/api/smart_runtime.py` 持有异步 HTTP 池和受控检索线程池，模型请求与向导生成共用并发额度。`agent/api/ask_sessions.py` 在单进程跟踪流式取消。`web/chat_stream.py` 管理后台网络任务，界面状态由 Streamlit 脚本线程更新。
 - 嵌入模型的变更要求全量重建向量索引。修改知识块字段时，应检查建库、BM25、Chroma 元数据、引用、API 和评测链路。
 - 管理员 token 与办事会话目前存于进程内存。单进程演示可用，多进程部署前需替换为共享存储。
 - 知识库按单个 Uvicorn 工作进程运行。同一库由 SQLite 所有权锁保护。索引准备成功后再提交发布状态，历史引用通过旧块 ID 追溯。

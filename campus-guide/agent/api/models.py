@@ -10,6 +10,7 @@ from datetime import date
 from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from agent.qa.history import HistoryTurn
 from agent.sop.models import MatterConfig
 
 
@@ -96,14 +97,6 @@ class CitationProblemOut(BaseModel):
     reason: str
 
 
-class ChecklistItem(BaseModel):
-    """材料清单中的一项。"""
-
-    item: str
-    where: str
-    done: bool = False
-
-
 class Confidence(BaseModel):
     """答案置信度。"""
 
@@ -164,82 +157,13 @@ class AskUser(BaseModel):
     college: str | None = None
 
 
-class RecentTurn(BaseModel):
-    query: str = Field(min_length=1, max_length=500)
-    topic: str = Field(max_length=320)
-
-
-class ConversationContext(BaseModel):
-    active_topic: str = Field(default="", max_length=320)
-    active_matter_id: str | None = Field(default=None, max_length=64)
-    clarification_count: int = Field(default=0, ge=0, le=2)
-    pending_field: str | None = Field(default=None, max_length=60)
-    recent_turns: list[RecentTurn] = Field(default_factory=list, max_length=6)
-
-
-class EvidenceRow(BaseModel):
-    name: str
-    hours: str | None = None
-    location: str | None = None
-    citation: int
-
-    def as_text(self) -> str:
-        values = [v or "未列明" for v in (self.name, self.hours, self.location) if v is not None]
-        return " · ".join(values) + f"[{self.citation}]"
-
-
-class AnswerSection(BaseModel):
-    answer_type: str = "text"
-    summary: str = ""
-    items: list[EvidenceRow] = Field(default_factory=list)
-    task_id: str
-    topic: str
-    status: Literal["answered", "partial", "refused", "clarify", "conflict", "interrupted"]
-    answer: str
-    pending_field: str | None = None
-    clarification_count: int = 0
-    clarification: str = ""
-    conditions: list[str] = Field(default_factory=list)
-    time_notice: str = ""
-    citation_indices: list[int] = Field(default_factory=list)
-    matter_id: str | None = None
-    guide_available: bool = False
-    followups: list[str] = Field(default_factory=list)
-
-
 class AskRequest(BaseModel):
-    """问答请求。"""
+    """问答请求。未知字段（如旧版 profile、ablation）一律忽略。"""
 
-    profile: Literal["smart", "legacy"] = "legacy"
-    context: ConversationContext | None = None
-    progress: bool = False
-    structured: bool = False
-    stream_mode: Literal["section", "sentence"] = "section"
-    query: str = Field(max_length=500)
-    session_id: str | None = None
-    user: AskUser | None = None
+    query: str = Field(min_length=1, max_length=500)
+    history: list[HistoryTurn] = Field(default_factory=list, max_length=20)
     stream: bool = False
-    ablation: Literal[
-        "vector_only",
-        "bm25_only",
-        "no_rrf",
-        "no_rerank",
-        "no_cite",
-        "no_retrieval",
-    ] | None = None
-
-    @model_validator(mode="after")
-    def validate_profile(self) -> Self:
-        if self.profile == "smart" and self.ablation:
-            raise ValueError("智能问答与旧版消融评测不能同时使用")
-        return self
-
-
-class GuideAsk(AskRequest):
-    """只由后端根据向导会话生成。"""
-    goal: str
-    keywords: list[str]
-    conditions: dict[str, str]
+    user: AskUser | None = None
 
 
 class GuideGenerate(BaseModel):
@@ -254,30 +178,38 @@ class AskCancelResponse(BaseModel):
     status: Literal["cancelling", "finished"]
 
 
+class Clarification(BaseModel):
+    """需要用户补充时的澄清问题与候选项。"""
+
+    question: str
+    options: list[str] = Field(default_factory=list)
+
+
+class GuideLink(BaseModel):
+    """回答末尾建议进入的办事向导事项。"""
+
+    matter_id: str
+    name: str
+
+
 class AskResponse(BaseModel):
     """问答响应。"""
 
     msg_id: str
-    route: Literal["qa", "procedure", "chitchat", "invalid"]
+    route: Literal["qa", "invalid"] = "qa"
     answer: str
     citations: list[Citation] = Field(default_factory=list)
-    checklist: list[ChecklistItem] = Field(default_factory=list)
-    steps: list[str] = Field(default_factory=list)
-    matter: dict[str, Any] | None = None
+    result_status: Literal["answered", "partial", "clarify", "refused", "unavailable", "interrupted"]
     confidence: Confidence
+    clarification: Clarification | None = None
     followups: list[str] = Field(default_factory=list)
+    guide: GuideLink | None = None
     problems: list[CitationProblemOut] = Field(default_factory=list)
-    latency_ms: int
-    generation_source: Literal["none", "llm", "extractive", "direct"] = "none"
-    profile: Literal["legacy", "smart"] = "legacy"
-    result_status: Literal["answered", "partial", "clarify", "refused", "unavailable", "interrupted"] | None = None
-    planner_source: Literal["rule", "llm", "none"] = "none"
-    sections: list[AnswerSection] = Field(default_factory=list)
-    retrieval_rounds: int = 0
     model_calls: int = 0
-    model_attempts: int | None = None
-    ablation: str | None = None
+    model_attempts: int = 0
+    tool_trace: list[dict[str, Any]] = Field(default_factory=list)
     timings_ms: dict[str, int] = Field(default_factory=dict)
+    latency_ms: int = 0
 
 
 # ---------------------------------------------------------------------------

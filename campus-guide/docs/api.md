@@ -1,6 +1,6 @@
 # 校园百事通 · 接口契约
 
-已实现公开文档列表、历史引用、知识库管理、检索、问答、办事向导、天气、通知、反馈和评测等接口。`/api/ask` 支持 SSE 与消融评测。校历、电话及空教室工具因数据源待确认，返回 `501`。路径和操作由 `tests/test_api_routers.py` 检查。
+已实现公开文档列表、历史引用、知识库管理、检索、问答、办事向导、天气、通知、反馈和评测等接口。`/api/ask` 支持 SSE 流式输出与显式取消。校历、电话及空教室工具因数据源待确认，返回 `501`。路径和操作由 `tests/test_api_routers.py` 检查。
 
 | 路由模块 | 业务域 | 本章节 |
 |---|---|---|
@@ -59,94 +59,74 @@
 
 ## 2. `POST /api/ask` · 编排层
 
-按 `profile` 选择处理流程。原有客户端省略该字段时仍使用兼容流程。新版对话页显式选择 `smart`。
+工具调用式问答：模型自主调用检索工具，回答为连贯的 Markdown 正文，行内以 `[n]` 标注出处。后端无状态，多轮历史由客户端携带。每轮最多 4 次模型调用、总时限 60 秒（`QA_MAX_MODEL_CALLS`、`QA_TOTAL_TIMEOUT`），超限时基于已有材料作答。请求体中的未知字段一律忽略。
 
 请求字段：
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `query` | string | 是 | 用户问题 |
-| `session_id` | string | 否 | 多轮会话标识 |
-| `profile` | string | 否 | 默认 `legacy`。选用 `smart` 时同时传入非空 `ablation` 返回 422 |
-| `progress` | boolean | 否 | 默认 false。智能问答流式请求开启后接收阶段进度 |
-| `stream_mode` | string | 否 | 默认 `section`。智能问答流式请求使用 `sentence` 启用逐句出处、分项状态和显式取消 |
-| `structured` | bool | 否 | 默认 false。智能逐句 SSE 启用表格和澄清事件，最终文本仍可独立读取 |
-| `context` | object | 否 | 追问上下文，含 `active_topic`、可选 `active_matter_id` 和 `recent_turns`。近期每轮含 `query`、`topic`，服务端默认截取最近 3 轮和合计 1500 字符。仅用于理解问题，`pending_field` 为待补条件名，`clarification_count` 为连续追问次数（0 至 2） |
+| `query` | string | 是 | 用户问题，1 至 500 字 |
+| `history` | array | 否 | 最近若干轮历史，最多 20 条，每条 `{role: user\|assistant, content, status?}`。`status` 为上一条助手回答的 `result_status`，连续两次 `clarify` 后不再追问。服务端按 `CHAT_CONTEXT_TURNS`、`CHAT_CONTEXT_MAX_CHARS` 再截断，助手内容去掉 `[n]` 与尾注。历史只用于理解指代，制度事实每轮重新检索 |
+| `stream` | bool | 否 | 是否以 SSE 流式返回；默认 false |
 | `user` | object | 否 | `{role, college}` |
-| `stream` | bool | 否 | 是否流式返回；默认 false |
-| `ablation` | enum \| null | 否 | 评测用消融模式：`vector_only` / `bm25_only` / `no_rrf` / `no_rerank` / `no_cite` / `no_retrieval`；`no_cite` 使用不要求行内引用的提示词并跳过引用校验；默认 null 即完整系统 |
 
-响应字段：
+响应字段（`AskResponse`）：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `msg_id` | string | 消息 ID |
-| `route` | enum | `qa` / `procedure` / `chitchat` / `invalid` |
-| `answer` | string | 回答正文，含 `[n]` |
-| `citations[]` | array | `{idx, chunk_id, doc_id, doc_title, section_path, page, snippet, source_url}` |
-| `checklist[]` | array | `{item, where, done}` |
+| `route` | enum | `qa` / `invalid`。`invalid` 表示隐私或违规请求被规则拦截 |
+| `answer` | string | Markdown 回答正文，含 `[n]` |
+| `citations[]` | array | `{idx, chunk_id, doc_id, doc_title, section_path, page, snippet, source_url, ...}`，`idx` 对应正文 `[n]`，可能不连续 |
+| `result_status` | enum | 见下表 |
 | `confidence` | object | `{level, score, reason}` |
-| `followups[]` | array | 追问建议 |
-| `problems[]` | array | 引用校验问题，`{sentence, reason}`；无问题时为空 |
+| `clarification` | object \| null | `{question, options[]}`，仅 `clarify` 时有值 |
+| `followups[]` | array | 推荐追问 |
+| `guide` | object \| null | `{matter_id, name}`，用户想办理已发布事项时给出，客户端以 `matter_id` 调用 `POST /api/sop/start` |
+| `problems[]` | array | 未通过核验的句子，`{sentence, reason}`；无问题时为空 |
+| `model_calls` | int | 模型逻辑调用数，最多 4 次 |
+| `model_attempts` | int | 上游 HTTP 尝试数，含重试 |
+| `tool_trace[]` | array | 工具调用记录，如 `{tool, query}` |
+| `timings_ms` | object | 阶段耗时 |
 | `latency_ms` | int | 服务端耗时 |
-| `generation_source` | enum | `llm`、`extractive`、`direct` 或 `none`；显式标记模型生成、抽取式兜底、直接整理或直答或未调用生成器 |
-| `profile` | string | 实际处理策略 |
-| `planner_source` | enum | `rule`、`llm` 或 `none`，表示规划来源 |
-| `retrieval_rounds` | int | 首轮实际检索的任务数加补查任务次数，不含底层各表达的独立召回 |
-| `model_calls` | int | 模型逻辑调用数，智能问答最多 4 次，网络重试另计 |
-| `model_attempts` | int 或 null | 智能问答 JSON 与逐句 SSE 最终响应记录上游 HTTP 尝试数，含重试。排队失败未发请求时为 0 |
-| `timings_ms` | object | 智能问答阶段耗时，可能包含 `planning_ms`、`retrieval_ms`、`verification_ms`、`generation_ms`、`first_verified_ms` 和 `total_ms` |
-| `result_status` | string 或 null | 智能问答返回 `answered`、`partial`、`clarify`、`refused`、`unavailable` 或 `interrupted`。旧版为 null |
-| `sections` | array | 智能问答分项结果，兼容流程为空数组 |
-| `matter`、`steps` | object 或 null、array | 兼容旧版办事信息，智能问答使用分项向导入口 |
-| `ablation` | string \| null | 本次请求的消融模式 |
 
-### 智能问答
+`result_status`：
+
+| 值 | 含义 |
+|---|---|
+| `answered` | 有引用且全部句子通过核验 |
+| `partial` | 有句子未通过核验，正文保留并标注“请核对原文” |
+| `clarify` | 需要用户补充信息，见 `clarification` |
+| `refused` | 无证据或回答为拒答，建议咨询对应部门 |
+| `unavailable` | 缺少模型配置、首句输出前模型失败或超时。由用户重试或手动切换检索 |
+| `interrupted` | 已输出部分内容后中断，保留已输出内容 |
+
+核验规则：引用编号必须来自本轮检索结果，非法编号被剔除并标注；句中数字、金额和日期必须出现在所引原文中；含数字却无引用的句子视为未核验。未核验的句子不删除，只标注。回答结束后会复核引用块是否仍然有效，已失效的引用句标注“资料已变更”；复核未能完成（超时或异常）时不逐句标注，只在 `confidence.reason` 写明“未完成出处复核”。数字核验对千分位逗号（5,000 与 5000）和日期写法（2025-09-01、2025/9/1 与 2025年9月1日）做了规范化。
+
+空字符串因 `min_length=1` 返回 422，纯空白返回 400，其他字段格式或长度错误同样返回 422，问答限流返回 429（每 IP 每分钟 20 次）。模型故障不返回 5xx，而是返回 `result_status=unavailable` 的 200 响应。
 
 请求示例
 
 ```json
-{"query":"补办校园卡和缓考分别需要什么材料？","profile":"smart","stream":true,"progress":true,"stream_mode":"sentence"}
+{"query":"那本科生呢？","history":[{"role":"user","content":"研究生奖学金怎么申请"},{"role":"assistant","content":"……","status":"answered"}],"stream":true}
 ```
-
-每项包含 `task_id`、`topic`、`status`、`answer`、`citation_indices`、`matter_id`、`guide_available` 和 `followups`。分项状态包括 `answered`、`partial`、`refused`、`clarify`、`conflict` 和 `interrupted`。引用编号指向顶层 `citations[].idx`，同一资料可以被多项使用。向导入口只传有效的 `matter_id` 给 `POST /api/sop/start`。
-
-分项新增 `answer_type`、`summary`、`items`、`conditions`、`time_notice`、`clarification`、`pending_field` 和 `clarification_count`。表格行含 name、hours、location、citation。未请求字段为 null，原文未列明为留空。引用编号仍指向顶层 citations。用户条件只用于理解和计算，不能替代制度依据。
-
-普通请求和流式最终响应共享业务状态。缺少模型配置、连接失败或模型超时返回 `unavailable`，由用户选择重试或手动检索。模型规划格式有误且规则无法可靠拆分时返回 `clarify`。仅部分事项有依据时分别展示。请求为空返回 400，字段格式或长度错误返回 422，问答限流返回 429。
-
-### 兼容问答
-
-未配置 DeepSeek Key 时自动走抽取式回答。
-检索无命中或最高分低于 `REFUSE_SCORE`（默认 0.15）时，回答会说明暂未查到相关规定，`citations` 为空；有弱命中时还会通过 `followups` 提供澄清建议。
-
-对于明确的并列提问，各子问题分别检索，过滤低于 `REFUSE_SCORE` 的块后轮流取材，按 `chunk_id` 去重。按任务轮流分配可用证据；可共享同一块，缺少证据时不拿其他事项的材料补答。
-
-整条拒答、无有效引用或回答中断时，默认问答置信度为 `low`。部分拒答保留已验证部分的引用，最高为 `medium`。完整回答仍结合可验证事实与校验问题判断置信度。
 
 ### 流式（`stream: true`）
 
-响应类型为 `text/event-stream`。正常流从 `meta` 开始，以可选的 `citations` 和必有的 `final` 结束。进度、心跳、重试、分项和正文事件可在中间交错。下表中的逐句事件仅在 `profile=smart`、`stream=true`、`stream_mode=sentence` 同时启用时出现。
+响应类型为 `text/event-stream`。事件顺序为 `meta`，随后 `progress`、`delta`、`clarification`、`retry`、`heartbeat` 可交错出现，以 `final` 或 `cancelled` 结束。任何未预期异常都以 `unavailable` 状态的 `final` 收尾，不直接断流。
 
 | 事件 | data | 说明 |
 |---|---|---|
-| `meta` | `{msg_id, route, request_id?, cancel_token?}` | 路由结果。逐句模式额外提供取消凭证 |
-| `progress` | `{stage, message, task_count?, completed?}` | 仅智能问答显式开启。阶段包括 planning、retrieval、generation、verification，可在正文片段之间出现 |
-| `heartbeat` | `{elapsed_ms}` | 智能问答开启 `progress` 后在等待期间定期发送。其他流可收到 SSE 注释保活 |
-| `tasks` | `{tasks: [{task_id, topic}]}` | 逐句模式的事项顺序，在对应正文前发出 |
-| `delta` | `{text, task_id?, seq?, citations?}` | 逐句模式只发送已校验的完整句子。携带所属事项、从 1 开始的单调递增序号和本句所用的出处 |
-| `section_done` | `AnswerSection` | 逐句模式的分项结论。可保留其中的已核验内容及资料不足或澄清说明 |
-| `table_start` | {task_id, summary} | 开始展示原文清单 |
-| `table_row` | {task_id, row, citation} | 一条带原文引用的记录 |
-| `table_end` | {task_id} | 该清单已传输完毕 |
-| `clarification` | {task_id, question} | 当前待补信息，以 section_done 和 final 为准 |
-| `retry` | `{attempt, delay_ms}` | 逐句模式中，上游将于退避后进行的物理尝试。尝试号在每次逻辑调用内计数 |
-| `citations` | `Citation[]` | 正文结束后仅发送实际引用且校验通过的块；没有合格块或拒答时不发送 |
-| `final` | `AskResponse` | 含置信度与引用校验后的结果。同一响应中的出处编号保持一致 |
-| `error` | `{detail}` | 生成过程出错，之后不再有 `final` |
-| `cancelled` | `{status: "cancelled"}` | 逐句模式主动取消后的终止事件，之后不再发送 `final` |
+| `meta` | `{msg_id, request_id, cancel_token}` | 首个事件，提供取消凭证 |
+| `progress` | `{stage, message}` | 阶段为 `thinking`、`searching`、`reading`、`answering` |
+| `delta` | `{seq, text, citations[], verified, note}` | 一条已核验的完整句子。`seq` 从 1 递增；`verified=false` 时 `note` 为未核验原因；`citations` 为本句所用出处 |
+| `clarification` | `{question, options[]}` | 需要用户补充信息，之后以 `final`（`clarify`）收尾 |
+| `retry` | `{attempt, delay_ms}` | 上游将于退避后重试，仅在尚未输出正文时发生 |
+| `heartbeat` | `{elapsed_ms}` | 等待期间定期发送 |
+| `cancelled` | `{status: "cancelled"}` | 主动取消后的终止事件，之后不再发送 `final` |
+| `final` | `AskResponse` | 最终响应 |
 
-收到 `final` 时以其正文、分项和出处为准。流因取消或异常结束时，可保留此前收到的逐句正文及其出处，并标记为已停止或回答中断。`idx` 对应正文 `[n]`，可能不连续，按 `idx` 合并出处。完整拒答的出处为空。旧版 `legacy` 的流式片段仍按原契约由 `final` 校正。
+收到 `final` 时以其 `answer`、`citations`、`result_status` 为准。流因取消或断开结束时，客户端保留此前收到的已核验句子及其出处。完整拒答的出处为空。
 
 ### `POST /api/ask/{request_id}/cancel`
 
@@ -252,7 +232,7 @@
 - `POST /api/sop/start` 提交 `{matter_id}`。服务端分配 session_id 和 session_token。后续路径以 `/api/sop/{session_id}` 为前缀，请求头必须带 `X-Guide-Token`。旧版无令牌客户端需同步升级。
 - `GET` 会话本身返回当前步骤、已填条件、状态和 revision，查询不续期。
 - `POST /step` 传 `{session_id, revision, step_id, action, value}`。answer 携带当前步骤 ID，普通值用字符串，多选用字符串数组。其他动作有 back、restart、cancel、regenerate。最后一步返回 ready 和 generation_id。
-- `POST /generate` 传 `{generation_id}`，按智能问答逐句模式返回 SSE。重复生成或修订冲突返回 409。停止生成沿用问答取消凭证和 `POST /api/ask/{request_id}/cancel`。重新生成前先提交 regenerate。
+- `POST /generate` 传 `{generation_id}`，返回 SSE，事件与 `/api/ask` 流式相同（`meta`、`progress`、`delta`、`final` 等）。向导不调用规划模型，仅用事项配置检索并生成。重复生成或修订冲突返回 409。停止生成沿用问答取消凭证和 `POST /api/ask/{request_id}/cancel`。重新生成前先提交 regenerate。
 - `POST /cancel` 结束办理。无效令牌、已删除或过期会话返回 404。
 
 ### 后台事项

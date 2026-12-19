@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from retrieval.cite import CitationProblem, verify_citations
 from retrieval.expansion import Reader
 from retrieval.hybrid import HybridRetriever, SearchHit
 
@@ -26,11 +25,3 @@ class RetrievalService:
     ) -> list[SearchHit]:
         """检索与问题相关的知识块；mode 见 retrieval.hybrid.SEARCH_MODES。"""
         return self.retriever.search(query, top_k=top_k, filters=filters, mode=mode)
-
-    def verify(
-        self,
-        answer: str,
-        citations: dict[int, str],
-    ) -> list[CitationProblem]:
-        """校验答案引用。"""
-        return verify_citations(answer, citations)

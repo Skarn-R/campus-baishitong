@@ -4,16 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 import time
-from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Iterator
+from abc import ABC
+from collections.abc import AsyncGenerator
 from contextlib import aclosing
-from typing import Literal, TypedDict
+from dataclasses import dataclass
+from typing import Literal, NotRequired, TypedDict
 
 import httpx
 
 import config
-from agent.llm_guard import CallMetrics, RetryNotice, guarded_async_request, guarded_request, remaining
+from agent.llm_guard import CallMetrics, RetryNotice, guarded_async_request, remaining
+
+logger = logging.getLogger(__name__)
+
+_UNSUPPORTED = re.compile(r"not support|unsupported|unknown (?:field|parameter)|unrecognized|extra inputs? are not permitted")
+_TOOL_WORDS = re.compile(r"tool|function")
+
+
+def _tools_rejected(detail: str) -> bool:
+    """只在措辞明确表示不支持、且提到 tool/function 时才判定为不支持工具；其他 400/422 按普通错误处理。"""
+    return bool(_UNSUPPORTED.search(detail) and _TOOL_WORDS.search(detail))
+
 
 Role = Literal["system", "user", "assistant", "tool"]
 
@@ -22,20 +36,33 @@ class ChatMessage(TypedDict):
     """一条对话消息。"""
 
     role: Role
-    content: str
+    content: str | None
+    # role="tool" 时回填对应调用的 id。
+    tool_call_id: NotRequired[str]
+    # role="assistant" 时携带的工具调用，OpenAI 兼容格式。
+    tool_calls: NotRequired[list[dict]]
+
+
+@dataclass
+class ToolCall:
+    """模型发起的一次工具调用；arguments 为原始 JSON 字符串，由调用方解析校验。"""
+
+    id: str
+    name: str
+    arguments: str
+
+
+class ToolsUnsupported(RuntimeError):
+    """上游明确拒绝 tools 参数，调用方应降级为预检索模式。"""
 
 
 class LLMClient(ABC):
-    """大模型统一接口。"""
+    """大模型统一接口；仅提供异步流式调用。"""
 
-    @abstractmethod
-    def chat(self, messages: list[ChatMessage], temperature: float) -> str:
-        """发送对话并返回模型文本。"""
-        raise NotImplementedError
-
-    def chat_stream(self, messages: list[ChatMessage], temperature: float) -> Iterator[str]:
-        """流式返回模型文本片段；默认退化为一次性返回。"""
-        yield self.chat(messages, temperature)
+    @property
+    def supports_tools(self) -> bool:
+        """是否支持工具调用；测试替身可覆盖。"""
+        return False
 
 
 def _connection_limits() -> httpx.Limits:
@@ -68,6 +95,39 @@ def _stream_line(line: str) -> tuple[str, bool]:
         return "", False
 
 
+def _stream_event(line: str) -> tuple[str, list[dict], bool]:
+    """解析一行 SSE：返回正文增量、工具调用分片与是否结束；忽略 reasoning_content。"""
+    if not line.startswith("data:"):
+        return "", [], False
+    body = line[5:].strip()
+    if body == "[DONE]":
+        return "", [], True
+    try:
+        choice = json.loads(body)["choices"][0]
+        delta = choice.get("delta") or {}
+        text = delta.get("content")
+        fragments = delta.get("tool_calls")
+        return (
+            text if isinstance(text, str) else "",
+            [item for item in fragments if isinstance(item, dict)] if isinstance(fragments, list) else [],
+            bool(choice.get("finish_reason")),
+        )
+    except (ValueError, TypeError, AttributeError, KeyError, IndexError):
+        return "", [], False
+
+
+def _merge_fragment(slots: dict[int, dict[str, str]], fragment: dict) -> None:
+    index = fragment.get("index")
+    slot = slots.setdefault(index if isinstance(index, int) else len(slots), {"id": "", "name": "", "arguments": ""})
+    if isinstance(fragment.get("id"), str) and fragment["id"]:
+        slot["id"] = fragment["id"]
+    function = fragment.get("function") or {}
+    if isinstance(function.get("name"), str):
+        slot["name"] += function["name"]
+    if isinstance(function.get("arguments"), str):
+        slot["arguments"] += function["arguments"]
+
+
 class DeepSeekClient(LLMClient):
     """DeepSeek OpenAI 兼容接口实现。"""
 
@@ -77,7 +137,6 @@ class DeepSeekClient(LLMClient):
         base_url: str,
         model: str,
         timeout: float | None = None,
-        client: httpx.Client | None = None,
     ) -> None:
         """保存 DeepSeek 配置。"""
         if not api_key:
@@ -86,67 +145,16 @@ class DeepSeekClient(LLMClient):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = config.llm_timeout() if timeout is None else min(600.0, max(0.01, timeout))
-        self._client = client or httpx.Client(
-            limits=_connection_limits(),
-            trust_env=config.use_system_proxy(self.base_url),
-        )
 
-    def with_timeout(self, seconds: float) -> DeepSeekClient:
-        """单次调用使用剩余预算，避免调整共享客户端影响并发请求。"""
-        return DeepSeekClient(
-            self.api_key, self.base_url, self.model, min(self.timeout, seconds),
-            client=self._client,
-        )
-
-    def close(self) -> None:
-        """释放进程级 HTTP 连接池。"""
-        self._client.close()
+    @property
+    def supports_tools(self) -> bool:
+        return True
 
     def _params(self, messages: list[ChatMessage], temperature: float, stream: bool):
         return {
             "headers": {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
             "json": {"model": self.model, "messages": messages, "temperature": temperature, "stream": stream},
         }
-
-    def _request(
-        self, messages: list[ChatMessage], temperature: float, stream: bool,
-    ) -> Iterator[str]:
-        params = self._params(messages, temperature, stream)
-        url = f"{self.base_url}/chat/completions"
-
-        def attempt(deadline: float) -> Iterator[str]:
-            budget = remaining(deadline)
-            timeout = httpx.Timeout(budget, connect=min(10.0, budget))
-            if not stream:
-                response = self._client.post(url, **params, timeout=timeout)
-                response.raise_for_status()
-                yield response.json()["choices"][0]["message"]["content"]
-                return
-            with self._client.stream("POST", url, **params, timeout=timeout) as response:
-                response.raise_for_status()
-                finished = False
-                for line in response.iter_lines():
-                    remaining(deadline)
-                    delta, finished = _stream_line(line)
-                    if delta:
-                        yield delta
-                    if finished:
-                        return
-                if not finished:
-                    raise RuntimeError("模型响应在结束标记前中断")
-
-        try:
-            yield from guarded_request(attempt, stream=stream, timeout=self.timeout)
-        except Exception as exc:
-            raise RuntimeError(f"DeepSeek 调用失败：{type(exc).__name__}") from exc
-
-    def chat_stream(self, messages: list[ChatMessage], temperature: float) -> Iterator[str]:
-        """以 SSE 方式逐段产出文本。"""
-        yield from self._request(messages, temperature, stream=True)
-
-    def chat(self, messages: list[ChatMessage], temperature: float) -> str:
-        """普通请求仅在收到完整正文后记录首字耗时。"""
-        return "".join(self._request(messages, temperature, stream=False))
 
     async def request_async(
         self, pool: httpx.AsyncClient, messages: list[ChatMessage], temperature: float, *,
@@ -194,6 +202,84 @@ class DeepSeekClient(LLMClient):
             )) as pieces:
                 async for piece in pieces:
                     yield piece
+        except (httpx.HTTPError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError(f"DeepSeek 调用失败：{type(exc).__name__}") from exc
+
+    async def chat_tools_async(
+        self, pool: httpx.AsyncClient, messages: list[ChatMessage],
+        tools: list[dict] | None, tool_choice: str | None, *, temperature: float, deadline: float,
+        metrics: CallMetrics, on_retry: RetryNotice | None,
+    ) -> AsyncGenerator[tuple[str, object], None]:
+        """流式调用并产出 ("text", str) 与 ("tool_calls", list[ToolCall])。
+
+        工具调用分片只在流结束时合并后一次性产出；首个分片起即视为已开始输出，不再重试。
+        """
+        payload: dict = {
+            "model": self.model, "messages": messages, "temperature": temperature, "stream": True,
+        }
+        if tools:
+            payload["tools"] = tools
+            if tool_choice:
+                payload["tool_choice"] = tool_choice
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        url = f"{self.base_url}/chat/completions"
+        deadline = min(deadline, time.monotonic() + self.timeout)
+
+        async def attempt(end: float) -> AsyncGenerator[tuple[str, object], None]:
+            budget = remaining(end)
+            timeout = httpx.Timeout(budget, connect=min(config.llm_connect_timeout(), budget))
+            phase_end = min(end, time.monotonic() + config.llm_first_content_timeout())
+            slots: dict[int, dict[str, str]] = {}
+            started = False
+            async with asyncio.timeout(remaining(phase_end)) as timer:
+                async with pool.stream("POST", url, json=payload, headers=headers, timeout=timeout) as response:
+                    if tools and response.status_code in (400, 422):
+                        detail = (await response.aread()).decode("utf-8", "ignore").lower()
+                        if _tools_rejected(detail):
+                            logger.warning("llm tools rejected status=%s body=%s",
+                                           response.status_code, detail[:200])
+                            raise ToolsUnsupported("模型接口不支持工具调用")
+                    response.raise_for_status()
+                    lines = response.aiter_lines()
+                    while True:
+                        line = await anext(lines, None)
+                        if line is None:
+                            raise RuntimeError("模型响应在结束标记前中断")
+                        text, fragments, finished = _stream_event(line)
+                        events: list[tuple[str, object]] = []
+                        if text and (started or text.strip()):
+                            events.append(("text", text))
+                        if fragments:
+                            if not slots:
+                                events.append(("tool_start", None))
+                            for fragment in fragments:
+                                _merge_fragment(slots, fragment)
+                        if events:
+                            started = True
+                            phase_end = min(end, time.monotonic() + config.llm_stream_idle_timeout())
+                            timer.reschedule(None)
+                            for event in events:
+                                yield event
+                            timer.reschedule(asyncio.get_running_loop().time() + remaining(phase_end))
+                        if finished:
+                            calls = [
+                                # 缺 id 时按序号补齐，保证 assistant.tool_calls 与 tool 消息配对一致
+                                ToolCall(slot["id"] or f"call_{index}", slot["name"], slot["arguments"])
+                                for index, slot in sorted(slots.items()) if slot["name"]
+                            ]
+                            if calls:
+                                yield ("tool_calls", calls)
+                            return
+
+        try:
+            async with aclosing(guarded_async_request(
+                attempt, stream=True, deadline=deadline, metrics=metrics, on_retry=on_retry,
+            )) as pieces:
+                async for kind, value in pieces:
+                    if kind != "tool_start":
+                        yield kind, value
+        except ToolsUnsupported:
+            raise
         except (httpx.HTTPError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as exc:
             raise RuntimeError(f"DeepSeek 调用失败：{type(exc).__name__}") from exc
 

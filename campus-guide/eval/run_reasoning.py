@@ -1,4 +1,4 @@
-"""通过 HTTP 对照资料检索与智能问答。输出逐题记录供人工复核。"""
+"""通过 HTTP 对照资料检索与智能问答（`qa`）。输出逐题记录供人工复核。"""
 import argparse
 import json
 
@@ -42,6 +42,6 @@ if __name__ == "__main__":
         for case in cases()[:args.limit or None]:
             record = dict(case)
             if args.limit > 0:
-                for mode in ("search", "smart"):
+                for mode in ("search", "qa"):
                     record[mode] = request(client, case, mode)
             print(json.dumps(record, ensure_ascii=False), flush=True)

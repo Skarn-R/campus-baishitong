@@ -17,7 +17,7 @@
     - `routers/ops.py`      运维        /api/health、/api/feedback、/api/stats
 
 公共部件在 `common.py`（运行状态、入库任务、日志），接口模型在 `models.py`，
-管理端安全在 `security.py`，问答流程编排在 `ask_flow.py`。
+管理端安全在 `security.py`，问答引擎在 `agent/qa/`。
 
 `from agent.api import app` 与 `uvicorn agent.api:app` 保持可用；
 `python -m agent.api` 会读取 `.env` 的 API_HOST / API_PORT 启动。
@@ -132,17 +132,7 @@ for _router in (
     app.include_router(_router)
 
 
-# 兼容旧引用：拆分前这些名字都在 agent.api 顶层，测试与脚本可能直接引用。
-from agent.api.ask_flow import (  # noqa: E402
-    CHITCHAT_ANSWER,
-    CLARIFY_ANSWER,
-    INVALID_ANSWER,
-    REFUSE_ANSWER,
-    build_citations,
-    grade,
-    plan_ask,
-    split_coordinated_query,
-)
+# 兼容旧引用：这些名字拆分前在 agent.api 顶层，测试与脚本可能直接引用。
 from agent.api.common import record_latency  # noqa: E402
 from agent.api.models import *  # noqa: E402,F401,F403
 from agent.api.security import (  # noqa: E402
@@ -159,21 +149,8 @@ __all__ = [
     "app",
     "API_VERSION",
     "get_state",
-    "plan_ask",
-    "grade",
-    "build_citations",
-    "split_coordinated_query",
-    "REFUSE_ANSWER",
-    "INVALID_ANSWER",
-    "CHITCHAT_ANSWER",
-    "CLARIFY_ANSWER",
     "require_admin",
 ]
-
-# 兼容拆分前的私有函数名：外部脚本或测试可能仍按旧名引用。
-_split_coordinated_query = split_coordinated_query
-_plan_ask = plan_ask
-_grade = grade
 
 
 if __name__ == "__main__":

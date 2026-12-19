@@ -10,7 +10,7 @@ from typing import ParamSpec, TypeVar
 import httpx
 
 import config
-from agent.llm import ChatMessage, DeepSeekClient, LLMClient, open_async_pool
+from agent.llm import ChatMessage, LLMClient, open_async_pool
 from agent.llm_guard import CallMetrics, RetryNotice, remaining
 
 T = TypeVar("T")
@@ -60,22 +60,11 @@ async def model_text(
     llm: LLMClient, pool: httpx.AsyncClient, messages: list[ChatMessage], temperature: float, *,
     stream: bool, deadline: float, metrics: CallMetrics, on_retry: RetryNotice | None,
 ) -> AsyncGenerator[str, None]:
-    if isinstance(llm, DeepSeekClient):
+    if hasattr(llm, "request_async"):
         async with aclosing(llm.request_async(
             pool, messages, temperature, stream=stream, deadline=deadline, metrics=metrics, on_retry=on_retry,
         )) as pieces:
             async for piece in pieces:
                 yield piece
         return
-    # 兼容原有同步适配器。生产使用的 DeepSeek 客户端走上面的可取消 HTTP 路径。
-    if not stream:
-        async with asyncio.timeout(remaining(deadline)):
-            yield await asyncio.to_thread(llm.chat, messages, temperature)
-        return
-    pieces = llm.chat_stream(messages, temperature)
-    while True:
-        async with asyncio.timeout(remaining(deadline)):
-            piece = await asyncio.to_thread(next, pieces, None)
-        if piece is None:
-            return
-        yield piece
+    raise RuntimeError("当前模型客户端不支持异步流式调用")

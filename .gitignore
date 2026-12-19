@@ -1,7 +1,20 @@
 # =====================================================================
 # 校园百事通 · 统一 .gitignore（仓库根目录唯一一份）
+# 采用白名单：根目录默认全部忽略，只跟踪下面明确列出的路径。
 # 路径中含斜杠的规则相对于仓库根目录；不含斜杠的规则匹配任意层级。
 # =====================================================================
+
+# ---- 根目录白名单 ----
+/*
+!/.gitignore
+!/README.md
+!/AGENTS.md
+!/CLAUDE.md
+!/.vscode/
+!/campus-guide/
+!/app/
+!/prototype/
+!/_work/
 
 # ---- 密钥与本地配置（绝不提交；仅保留 .env.example）----
 .env
@@ -38,23 +51,10 @@ campus-guide/logs/
 *.tmp
 nul
 
-# ---- campus-guide：运行时生成物 ----
-# 旧库路径保留忽略规则，防止其他本地检出误提交资料
-campus-guide/data/chroma/
-campus-guide/data/chunks.jsonl
-campus-guide/data/docs.json
-campus-guide/data/parsed/*
-# 运行时业务数据（通知、用户反馈）
-campus-guide/data/notices.json
-campus-guide/data/campus.sqlite3*
-campus-guide/data/knowledge.sqlite3*
-campus-guide/data/originals/
-campus-guide/data/staging/
-campus-guide/data/backups/
-campus-guide/data/knowledge_vectors/
-campus-guide/data/feedback.jsonl
-# 上传的原始资料（含用户上传文件，不入库）
-campus-guide/data/raw/*
+# ---- campus-guide：运行时数据（本地生成或用户资料，不入库）----
+# 仅保留 data/eval/ 下的评测题库；其余 data/ 内容全部忽略
+campus-guide/data/*
+!campus-guide/data/eval/
 # 评测输出
 campus-guide/eval/results/
 
@@ -64,13 +64,11 @@ app/data/chunks.jsonl
 app/data/docs.json
 app/shots/
 
-# ---- 赛事官方材料与本地参考文档（只保留在本地）----
+# ---- 本地参考材料与界面资料（只保留在本地，不入库）----
 附件/
+界面设计稿/
+界面验收截图/
 /*.docx
 /*.pptx
 /*.xlsx
 /*.pdf
-
-# ---- 本地独立工具与构建产物（非本项目运行时，不入库）----
-# CampusManager 是本机使用的 C# 管理工具，含编译产物与调试日志
-CampusManager/

@@ -6,7 +6,6 @@ from pathlib import Path
 
 from kb.structure import parse_structure
 from kb.structured_chunks import build_chunk_id, split_blocks
-from retrieval.cite import verify_citations
 from retrieval.embed import LocalHashEmbedder
 from retrieval.hybrid import rrf_fuse
 
@@ -49,11 +48,3 @@ def test_hash_embedder_shape() -> None:
     norm = sum(value * value for value in vector) ** 0.5
     assert 0.99 <= norm <= 1.01
 
-
-def test_citation_verification() -> None:
-    """引用与原文不匹配时应报告问题。"""
-    answer = "报销需要出差审批单和行程单 [1]。"
-    problems = verify_citations(answer, {1: "这里讲的是校园卡补办流程。"})
-    assert problems
-    ok = verify_citations(answer, {1: "报销需要出差审批单和行程单，材料齐全后交财务处。"})
-    assert not ok
