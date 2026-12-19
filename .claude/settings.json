@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cmd.exe //c start.bat*)",
+      "Bash(cmd.exe //c end.bat*)",
+      "Bash(netstat -ano*)",
+      "Bash(curl -s -m 10 http://127.0.0.1:*)"
+    ]
+  }
+}

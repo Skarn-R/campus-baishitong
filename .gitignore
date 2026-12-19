@@ -15,6 +15,9 @@
 !/app/
 !/prototype/
 !/_work/
+!/start.bat
+!/end.bat
+!/.claude/
 
 # ---- 密钥与本地配置（绝不提交；仅保留 .env.example）----
 .env
